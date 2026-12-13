@@ -55,7 +55,8 @@ export default function Dashboard({ settings, profile }) {
 
   const sumTotal = list => list.reduce((t, x) => t + Number(x.total || 0), 0)
   const discountsTotal = activeSales.reduce((t, s) => t + Number(s.discount || 0), 0)
-  const avgSale = activeSales.length ? pl.revenue / activeSales.length : 0
+  const gasRevenue = pl.revenue - Number(pl.product_revenue || 0)
+  const avgSale = activeSales.length ? gasRevenue / activeSales.length : 0
   const avgKg = activeSales.length ? pl.kg / activeSales.length : 0
   const grossMargin = pl.revenue > 0 ? ((pl.gross_profit / pl.revenue) * 100).toFixed(1) : '0.0'
   const netMargin = pl.revenue > 0 ? ((pl.net_profit / pl.revenue) * 100).toFixed(1) : '0.0'
@@ -103,7 +104,7 @@ export default function Dashboard({ settings, profile }) {
         <div className="kpi">
           <span>Sales revenue</span>
           <strong>{naira(pl.revenue)}</strong>
-          <small>{kg(pl.kg)} · {activeSales.length} sale{activeSales.length === 1 ? '' : 's'}</small>
+          <small>{kg(pl.kg)} · {activeSales.length} gas sale{activeSales.length === 1 ? '' : 's'} · Products {naira(pl.product_revenue)}</small>
         </div>
         <div className="kpi">
           <span>Approved expenses</span>
@@ -113,7 +114,7 @@ export default function Dashboard({ settings, profile }) {
         <div className="kpi">
           <span>Est. gross profit</span>
           <strong className={pl.gross_profit < 0 ? 'bad' : 'ok'}>{naira(pl.gross_profit)}</strong>
-          <small>Margin {grossMargin}% · Gas cost {naira(pl.cost_of_gas)}</small>
+          <small>Margin {grossMargin}% · Cost of goods {naira(pl.cost_of_gas)}</small>
         </div>
         <div className="kpi">
           <span>Est. net profit</span>

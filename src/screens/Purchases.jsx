@@ -2,6 +2,7 @@ import { supabase } from '../supabase'
 import { rpc, all, useLoad, naira, kg, today, downloadCsv } from '../lib'
 import { readDeliveries, TEMPLATE } from '../upload'
 import { Form, Field, Num, Select, Table, Act } from '../ui'
+import ProductPurchases from './ProductPurchases'
 
 export default function Purchases({ profile, settings, reloadSettings }) {
   const data = useLoad(async () => ({
@@ -54,6 +55,7 @@ export default function Purchases({ profile, settings, reloadSettings }) {
                 </span>
               : d.status])} />
       </section>
+      <ProductPurchases profile={profile} suppliers={suppliers} onChange={data.reload} />
       {suppliers.length > 0 && <>
         <Form title="Record a delivery" button="Send for approval" onSubmit={after(f => rpc('add_delivery', {
           p_supplier: Number(f.supplier), p_date: f.date, p_invoice: f.invoice, p_kg_invoiced: Number(f.invoiced),

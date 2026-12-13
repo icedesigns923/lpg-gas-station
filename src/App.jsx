@@ -3,6 +3,7 @@ import { supabase, isDemo } from './supabase'
 import { naira, useLoad } from './lib'
 import { Form, Field } from './ui'
 import Sell from './screens/Sell'
+import Products from './screens/Products'
 import Close from './screens/Close'
 import Expenses from './screens/Expenses'
 import Purchases from './screens/Purchases'
@@ -11,11 +12,11 @@ import Accounts from './screens/Accounts'
 import Admin from './screens/Admin'
 
 const TABS = {
-  operator: ['Sell', 'Expenses', 'Close day'],
-  accountant: ['Dashboard', 'Accounts', 'Expenses', 'Purchases'],
-  admin: ['Dashboard', 'Sell', 'Expenses', 'Purchases', 'Accounts', 'Close day', 'Admin'],
+  operator: ['Sell', 'Products', 'Expenses', 'Close day'],
+  accountant: ['Dashboard', 'Products', 'Accounts', 'Expenses', 'Purchases'],
+  admin: ['Dashboard', 'Sell', 'Products', 'Expenses', 'Purchases', 'Accounts', 'Close day', 'Admin'],
 }
-const SCREENS = { Sell, 'Close day': Close, Expenses, Purchases, Dashboard, Accounts, Admin }
+const SCREENS = { Sell, Products, 'Close day': Close, Expenses, Purchases, Dashboard, Accounts, Admin }
 
 const DemoBanner = () => isDemo
   ? <div className="demo" role="alert">DEMO. Records are saved only in this browser and can be lost. Do not enter real sales.</div>
