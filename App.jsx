@@ -1,0 +1,71 @@
+import { useEffect, useState } from 'react'
+import { supabase } from './supabase'
+import { useLoad } from './lib'
+import { Form, Field } from './ui'
+import Sell from './screens/Sell'
+import Close from './screens/Close'
+import Expenses from './screens/Expenses'
+import Purchases from './screens/Purchases'
+import Dashboard from './screens/Dashboard'
+import Accounts from './screens/Accounts'
+import Admin from './screens/Admin'
+
+const TABS = {
+  operator: ['Sell', 'Expenses', 'Close day'],
+  accountant: ['Dashboard', 'Accounts', 'Expenses', 'Purchases'],
+  admin: ['Dashboard', 'Sell', 'Expenses', 'Purchases', 'Accounts', 'Close day', 'Settings'],
+}
+const SCREENS = { Sell, 'Close day': Close, Expenses, Purchases, Dashboard, Accounts, Settings: Admin }
+
+export default function App() {
+  const [session, setSession] = useState(undefined)
+  useEffect(() => {
+    if (!supabase) return
+    supabase.auth.getSession().then(({ data }) => setSession(data.session))
+    const { data } = supabase.auth.onAuthStateChange((_e, s) => setSession(s))
+    return () => data.subscription.unsubscribe()
+  }, [])
+  if (!supabase) return <main><p className="card">Not connected. Copy .env.example to .env and add your Supabase details.</p></main>
+  if (session === undefined) return <main>Loading…</main>
+  if (!session) return (
+    <main>
+      <h1>Station manager</h1>
+      <Form title="Sign in" button="Sign in" onSubmit={async f => {
+        const { error } = await supabase.auth.signInWithPassword({ email: f.email, password: f.password })
+        if (error) throw new Error(error.message)
+      }}>
+        <Field label="Email" name="email" type="email" autoComplete="username" required />
+        <Field label="Password" name="password" type="password" autoComplete="current-password" required />
+      </Form>
+    </main>
+  )
+  return <Station key={session.user.id} userId={session.user.id} />
+}
+
+function Station({ userId }) {
+  const [tab, setTab] = useState(null)
+  const me = useLoad(async () => {
+    const p = await supabase.from('profiles').select('*').eq('id', userId)
+    if (p.error) throw new Error(p.error.message)
+    const profile = p.data[0]
+    if (!profile?.active) return { profile }
+    const s = await supabase.from('settings').select('id,station_name,price_per_kg,has_totalizer,stock_tolerance_kg')
+    if (s.error) throw new Error(s.error.message)
+    return { profile, settings: s.data[0] }
+  })
+  const signOut = <button type="button" className="small noprint" onClick={() => supabase.auth.signOut()}>Sign out</button>
+  if (me.error) return <main><p className="bad">{me.error}</p>{signOut}</main>
+  if (!me.data) return <main>Loading…</main>
+  const { profile, settings } = me.data
+  if (!settings) return <main><p className="card">Your account is not active yet. Ask the administrator.</p>{signOut}</main>
+  const tabs = TABS[profile.role]
+  const current = tabs.includes(tab) ? tab : tabs[0]
+  const Screen = SCREENS[current]
+  return (
+    <main>
+      <header><div><h1>{settings.station_name}</h1><span className="mute">{profile.full_name} · {profile.role}</span></div>{signOut}</header>
+      <nav className="noprint">{tabs.map(t => <button key={t} aria-current={t === current ? 'page' : undefined} onClick={() => setTab(t)}>{t}</button>)}</nav>
+      <Screen key={current} profile={profile} settings={settings} reloadSettings={me.reload} />
+    </main>
+  )
+}

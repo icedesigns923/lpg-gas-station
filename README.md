@@ -1,0 +1,62 @@
+# Station manager (release 1)
+
+Website for an LPG refilling station: sales and receipts, opening and closing the day, expenses,
+deliveries and suppliers, cashbook, profit and loss, dashboard, staff roles and an activity log.
+
+## Set up (about an hour)
+
+**1. Database (supabase.com)**
+1. Create a project. Choose a strong database password and keep it safe.
+2. Open the SQL editor, paste all of `supabase/schema.sql` and run it once.
+3. In the Authentication settings, **turn off new user sign-ups** and set a minimum password length of 12.
+4. In Authentication > Users, add yourself with an email and password.
+5. In the SQL editor, make yourself administrator (use your email):
+   `update profiles set role = 'admin', active = true where full_name = 'you@example.com';`
+6. Copy the Project URL and the **anon / publishable** key. Never put the `service_role` or secret key in the website.
+
+**2. Try it on your computer** (needs Node.js 22 or newer)
+
+    cp .env.example .env      # then paste in the URL and key
+    npm install
+    npm run dev
+
+**3. Put it online**
+Upload the folder to a private GitHub repository, then import it into Vercel, Netlify or Cloudflare Pages.
+Build command `npm run build`, output folder `dist`, and add the two `VITE_...` values as environment variables.
+Check the host's terms: some free plans do not allow business use.
+
+**4. First use**
+1. Settings: station name, price per kg, opening stock, its cost per kg, bank balance.
+   Enter these before the first day is opened.
+2. Add each staff member in Supabase, then switch them on in Settings and give them a role.
+
+## Daily routine
+1. Operator opens the day (cash at the station, and dispenser reading if you use it).
+2. Sales are recorded as they happen.
+3. Operator counts cash and stock and closes the day. They are not shown the expected figures.
+4. Administrator reviews Accounts and confirms POS and transfer payments against statements.
+
+Close every day. Until a day is closed, new sales stay under that day's date.
+
+## The two things still to check at the station
+- **Dispenser:** if it has a running total that never resets, choose "Yes" in Settings (between days).
+  The app then reports gas that passed the meter without a sale.
+- **Tank:** enter measured stock only from a calibrated method. Never convert a percentage by guesswork.
+  Without a measurement the app shows recorded stock only, and cannot detect losses from the tank.
+
+## Not in this release
+- **Correcting an approved expense, delivery or supplier payment, or a wrong deposit.** Check before saving.
+  Sales can be reversed only while their day is open.
+- Working without internet
+- Purchase orders, bank statement import, two-step sign-in
+- Customer database, marketing, staff attendance, compliance register, AI assistant
+- Weekly, supplier performance and customer reports
+
+## Before relying on it
+- Run it beside the notebook for at least a month and explain every difference.
+- Turn on backups (a paid Supabase plan) and try restoring one.
+- Ask a developer to review security, and an accountant to check the profit and tax treatment.
+
+## Tests
+`sh tests/run.sh` checks the money, stock and permission rules on a local PostgreSQL.
+It creates and drops a database called `lpg_test`. Never point it at your live database.

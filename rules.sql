@@ -1,0 +1,70 @@
+\set ON_ERROR_STOP on
+\set QUIET on
+insert into auth.users values ('00000000-0000-0000-0000-00000000000a','admin@x'),('00000000-0000-0000-0000-00000000000b','op@x'),('00000000-0000-0000-0000-00000000000c','new@x');
+update profiles set role='admin', active=true where full_name='admin@x';
+update profiles set active=true where full_name='op@x';
+create function fails(q text, like_ text) returns text language plpgsql as $$
+begin execute q; raise exception 'SHOULD HAVE FAILED: %', q;
+exception when others then
+  if sqlerrm like 'SHOULD HAVE%' or sqlerrm not ilike '%'||like_||'%' then raise; end if; return 'ok: '||like_; end $$;
+create function eq(a numeric, b numeric, what text) returns text language plpgsql as $$
+begin if a is distinct from b then raise exception '% expected % got %', what, b, a; end if; return 'ok: '||what; end $$;
+grant execute on function fails, eq to authenticated;
+set role authenticated;
+\set admin 'set app.uid = ''00000000-0000-0000-0000-00000000000a'';'
+\set op 'set app.uid = ''00000000-0000-0000-0000-00000000000b'';'
+:admin
+select save_settings('Test', 1200, true, 20, 3200, 900, 500000);
+:op
+select open_day(20000, 1000);
+select record_sale('11111111-1111-1111-1111-111111111111','','',12.5,0,'cash','');
+select record_sale('11111111-1111-1111-1111-111111111111','','',12.5,0,'cash','');
+select record_sale('22222222-2222-2222-2222-222222222222','Ada','',10,500,'transfer','T1');
+select eq((select count(*) from sales),2,'resend not duplicated');
+select fails($$select record_sale(gen_random_uuid(),'','',1,0,'pos','')$$,'reference');
+select fails($$select record_sale(gen_random_uuid(),'','',1,5000,'cash','')$$,'discount');
+select fails($$insert into sales(id) values (gen_random_uuid())$$,'permission denied');
+select fails($$update sales set total=1$$,'permission denied');
+select fails($$delete from sales$$,'permission denied');
+select fails($$select cost_per_kg from sales$$,'permission denied');
+select fails($$select avg_cost_per_kg from settings$$,'permission denied');
+select fails($$select dashboard()$$,'permission');
+select fails($$select reverse_sale('11111111-1111-1111-1111-111111111111','x')$$,'permission');
+select eq((select count(*) from days),0,'operator cannot see closing figures');
+select add_expense('Diesel','Diesel',3000,'cash');
+select fails($$select decide_expense(1,true)$$,'permission');
+set app.uid = '00000000-0000-0000-0000-00000000000c';
+select fails($$select record_sale(gen_random_uuid(),'','',1,0,'cash','')$$,'permission');
+select eq((select count(*) from sales),0,'inactive user sees nothing');
+:admin
+select decide_expense(1,true);
+select fails($$select decide_expense(1,false)$$,'already');
+select add_supplier('Depot','',0);
+select add_delivery(1,today(),'INV1',1000,990,1000000,50000);
+select fails($$select add_delivery(1,today(),'INV1',1,1,1,0)$$,'duplicate');
+select decide_delivery(1,true);
+-- on hand 3200-22.5=3177.5 @900, plus 990 costing 1,050,000
+select eq((dashboard()->>'book_stock')::numeric, 4167.5, 'book stock');
+select add_payment('supplier',1,400000,'bank','B1');
+select add_payment('deposit',null,5000,'cash','slip 1');
+select eq((select balance from supplier_balances()),650000,'supplier balance');
+select confirm_payment('22222222-2222-2222-2222-222222222222');
+select fails($$select confirm_payment('11111111-1111-1111-1111-111111111111')$$,'cannot');
+:op
+select fails($$select close_day(1,900,0,null,'')$$,'closing dispenser');
+select fails($$select close_day(1,1025,0,100,'')$$,'measured');
+-- meter moved 25, sold 22.5, test 0.5: 2 kg unexplained. cash 20000+15000-3000-5000
+select close_day(27000,1025,0.5,4160,'calibration chart');
+select fails($$select record_sale(gen_random_uuid(),'','',1,0,'cash','')$$,'Open the day');
+select fails($$select open_day(0,1025)$$,'already been closed');
+:admin
+select eq(unexplained_kg,2,'meter gap'), eq(cash_expected,27000,'cash expected'), eq(expected_stock_kg,4165,'expected stock') from days;
+select eq((dashboard()->>'book_stock')::numeric,4165,'book stock after close');
+select fails($$select reverse_sale('11111111-1111-1111-1111-111111111111','late')$$,'open day');
+select add_adjustment(-5,'Tank dip agreed');
+select eq((select sum(cash) from cashbook(today(),today())),7000,'cashbook cash');
+select eq((select sum(bank) from cashbook(today(),today())),-383500,'cashbook bank');
+select eq((profit_loss(today(),today())->>'net_profit')::numeric, 26500-20250-3000, 'profit');
+reset role;
+select fails($$delete from sales$$,'cannot be deleted');
+select fails($$update audit_log set actor=null$$,'cannot be deleted');
