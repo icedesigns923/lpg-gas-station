@@ -93,6 +93,12 @@ export default function Dashboard({ settings, profile }) {
 
       <Receipt ref={receiptRef} receipt={receipt} stationName={settings.station_name} onClose={() => setReceipt(null)} />
 
+      {Number(settings.reorder_level_kg) > 0 && Number(book_stock) <= Number(settings.reorder_level_kg) && (
+        <div className="notice" role="status">
+          <div><strong>Time to reorder.</strong> Recorded stock is {kg(book_stock)}. Your reorder level is {kg(settings.reorder_level_kg)}.</div>
+        </div>
+      )}
+
       <section className="kpis" aria-label="Key performance indicators">
         <div className="kpi">
           <span>Sales revenue</span>

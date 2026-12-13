@@ -59,7 +59,7 @@ function Station({ userId }) {
     if (p.error) throw new Error(p.error.message)
     const profile = p.data[0]
     if (!profile?.active) return { profile }
-    const s = await supabase.from('settings').select('id,station_name,price_per_kg,has_totalizer,stock_tolerance_kg')
+    const s = await supabase.from('settings').select('id,station_name,price_per_kg,has_totalizer,stock_tolerance_kg,reorder_level_kg,reorder_qty_kg')
     if (s.error) throw new Error(s.error.message)
     return { profile, settings: s.data[0] }
   })
