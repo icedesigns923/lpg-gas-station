@@ -8,15 +8,10 @@ function createMockSupabase() {
   const lagosDate = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Lagos' }).format(new Date())
   const nowIso = () => new Date().toISOString()
 
-  let saleSeq = 1
-  let nextExpenseId = 1
-  let nextSupplierId = 1
-  let nextDeliveryId = 1
-  let nextPaymentId = 1
-  let nextAdjustmentId = 1
-  let nextAuditId = 1
+  const STORAGE_KEY = 'lpg_station_mock_db_v1'
+  const SESSION_KEY = 'lpg_station_mock_session_v1'
 
-  const db = {
+  const defaultDb = () => ({
     profiles: [
       { id: '00000000-0000-0000-0000-00000000000a', full_name: 'Station Admin', role: 'admin', active: true },
       { id: '00000000-0000-0000-0000-00000000000b', full_name: 'Day Operator', role: 'operator', active: true },
@@ -42,11 +37,96 @@ function createMockSupabase() {
     payments: [],
     adjustments: [],
     audit_log: [],
+  })
+
+  const loadDb = () => {
+    const base = defaultDb()
+    try {
+      const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_KEY) : null
+      if (!raw) return base
+      const parsed = JSON.parse(raw)
+      for (const k of Object.keys(base)) {
+        if (Array.isArray(parsed?.[k])) base[k] = parsed[k]
+      }
+      if (!base.settings.length) base.settings = defaultDb().settings
+      if (!base.profiles.length) base.profiles = defaultDb().profiles
+    } catch { /* fallback to defaultDb */ }
+    return base
   }
 
-  let currentSession = {
-    user: { id: db.profiles[0].id, email: 'admin@station.local' },
+  let lastRaw = null
+  const db = loadDb()
+  try {
+    lastRaw = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_KEY) : null
+  } catch { /* ignore */ }
+
+  const maxId = (arr, fn = x => Number(x.id || 0)) => arr.reduce((m, x) => Math.max(m, fn(x)), 0)
+  let saleSeq = maxId(db.sales, s => Number(String(s.ref || '').replace(/^S-/, '')) || 0) + 1
+  let nextExpenseId = maxId(db.expenses) + 1
+  let nextSupplierId = maxId(db.suppliers) + 1
+  let nextDeliveryId = maxId(db.deliveries) + 1
+  let nextPaymentId = maxId(db.payments) + 1
+  let nextAdjustmentId = maxId(db.adjustments) + 1
+  let nextAuditId = maxId(db.audit_log) + 1
+
+  const refreshSeqs = () => {
+    saleSeq = maxId(db.sales, s => Number(String(s.ref || '').replace(/^S-/, '')) || 0) + 1
+    nextExpenseId = maxId(db.expenses) + 1
+    nextSupplierId = maxId(db.suppliers) + 1
+    nextDeliveryId = maxId(db.deliveries) + 1
+    nextPaymentId = maxId(db.payments) + 1
+    nextAdjustmentId = maxId(db.adjustments) + 1
+    nextAuditId = maxId(db.audit_log) + 1
   }
+
+  const syncDb = () => {
+    try {
+      const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_KEY) : null
+      if (raw && raw !== lastRaw) {
+        const parsed = JSON.parse(raw)
+        for (const k of Object.keys(db)) {
+          if (Array.isArray(parsed?.[k])) db[k] = parsed[k]
+        }
+        lastRaw = raw
+        refreshSeqs()
+      }
+    } catch { /* ignore storage errors */ }
+  }
+
+  const saveDb = () => {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const raw = JSON.stringify(db)
+        localStorage.setItem(STORAGE_KEY, raw)
+        lastRaw = raw
+      }
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('lpg-db-change'))
+      }
+    } catch { /* ignore quota errors */ }
+  }
+
+  const loadSession = () => {
+    try {
+      const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(SESSION_KEY) : undefined
+      if (raw === null || raw === undefined) {
+        return { user: { id: db.profiles[0].id, email: 'admin@station.local' } }
+      }
+      return raw ? JSON.parse(raw) : null
+    } catch {
+      return { user: { id: db.profiles[0].id, email: 'admin@station.local' } }
+    }
+  }
+
+  const saveSession = (session) => {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(SESSION_KEY, session ? JSON.stringify(session) : '')
+      }
+    } catch { /* ignore storage errors */ }
+  }
+
+  let currentSession = loadSession()
   const listeners = new Set()
   const notify = (event, session) => {
     for (const cb of listeners) {
@@ -72,6 +152,7 @@ function createMockSupabase() {
       old_row: old_row ? { ...old_row } : null,
       new_row: new_row ? { ...new_row } : null,
     })
+    saveDb()
   }
 
   const bookStock = () => {
@@ -297,6 +378,100 @@ function createMockSupabase() {
         sale.reversed_by = uid()
         sale.reverse_reason = reason
         logAudit('UPDATE', 'sales', prev, sale)
+        return null
+      }
+      case 'edit_sale': {
+        need('admin', 'accountant')
+        const sale = db.sales.find(s => s.id === args.p_id)
+        if (!sale) throw new Error('Sale not found')
+        const pKg = Number(args.p_kg)
+        const pricePerKg = Number(args.p_price_per_kg)
+        const discount = Number(args.p_discount || 0)
+        if (!pKg || pKg <= 0) throw new Error('Enter the quantity of gas')
+        if (!pricePerKg || pricePerKg <= 0) throw new Error('Enter a valid price per kg')
+        const total = Math.round(pKg * pricePerKg * 100) / 100 - discount
+        if (discount < 0 || total <= 0) throw new Error('Check the discount')
+        const method = args.p_method
+        if (!['cash', 'pos', 'transfer'].includes(method)) throw new Error('Invalid payment method')
+        const payRef = method === 'cash' ? '' : (args.p_ref || '').trim()
+        if (method !== 'cash' && !payRef) throw new Error('Enter the payment reference')
+
+        const prev = { ...sale }
+        sale.customer_name = (args.p_customer || '').trim() || 'Walk-in'
+        sale.phone = (args.p_phone || '').trim()
+        sale.kg = pKg
+        sale.price_per_kg = pricePerKg
+        sale.discount = discount
+        sale.total = total
+        sale.pay_method = method
+        sale.pay_ref = payRef
+        if (method === 'cash') {
+          sale.confirmed_at = null
+          sale.confirmed_by = null
+        }
+
+        const closedDay = db.days.find(d => d.day === sale.day && d.closed_at != null)
+        if (closedDay) {
+          const oldUsed = Number(closedDay.used_kg || 0)
+          const sold = db.sales
+            .filter(x => x.day === closedDay.day && x.reversed_at == null)
+            .reduce((acc, x) => acc + Number(x.kg), 0)
+          if (closedDay.closing_meter != null) {
+            closedDay.used_kg = Number(closedDay.closing_meter) - Number(closedDay.previous_meter ?? closedDay.opening_meter)
+            closedDay.unexplained_kg = closedDay.used_kg - Number(closedDay.test_kg || 0) - sold
+          } else {
+            closedDay.used_kg = sold + Number(closedDay.test_kg || 0)
+          }
+          closedDay.expected_stock_kg = Number(closedDay.expected_stock_kg) - (closedDay.used_kg - oldUsed)
+          const cashSales = db.sales
+            .filter(x => x.day === closedDay.day && x.pay_method === 'cash' && x.reversed_at == null)
+            .reduce((acc, x) => acc + Number(x.total), 0)
+          const cashExp = db.expenses
+            .filter(e => e.day === closedDay.day && e.paid_from === 'cash' && e.status === 'approved')
+            .reduce((acc, e) => acc + Number(e.amount), 0)
+          const cashPay = db.payments
+            .filter(p => p.day === closedDay.day && p.paid_from === 'cash')
+            .reduce((acc, p) => acc + Number(p.amount), 0)
+          closedDay.cash_expected = Number(closedDay.opening_float) + cashSales - cashExp - cashPay
+        }
+
+        logAudit('UPDATE', 'sales', prev, sale)
+        const { cost_per_kg: _hidden, ...pub } = sale
+        return pub
+      }
+      case 'delete_sale': {
+        need('admin', 'accountant')
+        const idx = db.sales.findIndex(s => s.id === args.p_id)
+        if (idx === -1) throw new Error('Sale not found')
+        const prev = { ...db.sales[idx] }
+        db.sales.splice(idx, 1)
+
+        const closedDay = db.days.find(d => d.day === prev.day && d.closed_at != null)
+        if (closedDay) {
+          const oldUsed = Number(closedDay.used_kg || 0)
+          const sold = db.sales
+            .filter(x => x.day === closedDay.day && x.reversed_at == null)
+            .reduce((acc, x) => acc + Number(x.kg), 0)
+          if (closedDay.closing_meter != null) {
+            closedDay.used_kg = Number(closedDay.closing_meter) - Number(closedDay.previous_meter ?? closedDay.opening_meter)
+            closedDay.unexplained_kg = closedDay.used_kg - Number(closedDay.test_kg || 0) - sold
+          } else {
+            closedDay.used_kg = sold + Number(closedDay.test_kg || 0)
+          }
+          closedDay.expected_stock_kg = Number(closedDay.expected_stock_kg) - (closedDay.used_kg - oldUsed)
+          const cashSales = db.sales
+            .filter(x => x.day === closedDay.day && x.pay_method === 'cash' && x.reversed_at == null)
+            .reduce((acc, x) => acc + Number(x.total), 0)
+          const cashExp = db.expenses
+            .filter(e => e.day === closedDay.day && e.paid_from === 'cash' && e.status === 'approved')
+            .reduce((acc, e) => acc + Number(e.amount), 0)
+          const cashPay = db.payments
+            .filter(p => p.day === closedDay.day && p.paid_from === 'cash')
+            .reduce((acc, p) => acc + Number(p.amount), 0)
+          closedDay.cash_expected = Number(closedDay.opening_float) + cashSales - cashExp - cashPay
+        }
+
+        logAudit('DELETE', 'sales', prev, null)
         return null
       }
       case 'confirm_payment': {
@@ -555,6 +730,7 @@ function createMockSupabase() {
       range(from, to) { state.rng = [from, to]; return builder },
       then(resolve, reject) {
         try {
+          syncDb()
           const role = myRole()
           let rows = [...(db[table] || [])]
           if (table === 'profiles') {
@@ -615,11 +791,13 @@ function createMockSupabase() {
           else userProfile = db.profiles.find(p => p.role === 'admin') || db.profiles[0]
         }
         currentSession = { user: { id: userProfile.id, email: email || 'user@station.local' } }
+        saveSession(currentSession)
         notify('SIGNED_IN', currentSession)
         return { data: { session: currentSession }, error: null }
       },
       async signOut() {
         currentSession = null
+        saveSession(null)
         notify('SIGNED_OUT', null)
         return { error: null }
       },
@@ -633,6 +811,7 @@ function createMockSupabase() {
         range(from, to) { rng = [from, to]; return builder },
         then(resolve, reject) {
           try {
+            syncDb()
             let data = runRpc(name, args)
             if (rng && Array.isArray(data)) data = data.slice(rng[0], rng[1] + 1)
             return Promise.resolve({ data, error: null }).then(resolve, reject)

@@ -1,9 +1,9 @@
 import { useRef, useState } from 'react'
 import { supabase } from '../supabase'
-import { rpc, all, useLoad, naira, kg, time } from '../lib'
-import { Form, Field, Num, Select, Facts, Table, Act } from '../ui'
+import { rpc, all, useLoad, naira, kg } from '../lib'
+import { Form, Field, Num, Select, Facts, Receipt, SalesSection } from '../ui'
 
-const COLS = 'id,ref,day,created_at,customer_name,phone,kg,price_per_kg,discount,total,pay_method,pay_ref,reversed_at,reverse_reason'
+const COLS = 'id,ref,day,created_at,customer_name,phone,kg,price_per_kg,discount,total,pay_method,pay_ref,confirmed_at,reversed_at,reverse_reason'
 
 export function OpenDay({ settings, done }) {
   return (
@@ -18,18 +18,30 @@ export function OpenDay({ settings, done }) {
 }
 
 export default function Sell({ settings, profile }) {
-  const day = useLoad(() => rpc('current_day'))
-  const sales = useLoad(async () => {
+  const canSeeAll = profile.role === 'admin' || profile.role === 'accountant'
+  const [scope, setScope] = useState('day')
+  const state = useLoad(async () => {
     const d = await rpc('current_day')
-    return d ? all(() => supabase.from('sales').select(COLS).eq('day', d.day).order('created_at', { ascending: false })) : []
-  })
+    const list = scope === 'all' && canSeeAll
+      ? await all(() => supabase.from('sales').select(COLS).order('created_at', { ascending: false }))
+      : d
+        ? await all(() => supabase.from('sales').select(COLS).eq('day', d.day).order('created_at', { ascending: false }))
+        : []
+    return { d, list }
+  }, [scope])
   const [mode, setMode] = useState('kg')
   const [qty, setQty] = useState('')
   const [discount, setDiscount] = useState('')
   const [method, setMethod] = useState('cash')
   const [receipt, setReceipt] = useState(null)
+  const receiptRef = useRef(null)
   // Same ID is reused until the server confirms, so retrying cannot record a sale twice
   const pending = useRef(crypto.randomUUID())
+
+  const showReceipt = sale => {
+    setReceipt(sale)
+    requestAnimationFrame(() => receiptRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }))
+  }
 
   const price = Number(settings.price_per_kg)
   const amount = Number(qty) || 0
@@ -37,20 +49,28 @@ export default function Sell({ settings, profile }) {
   const kilos = mode === 'kg' ? amount : Math.floor((amount + Number(discount)) / price * 100) / 100
   const pays = Math.max(Math.round(kilos * price * 100) / 100 - Number(discount), 0)
 
-  if (day.error) return <p className="bad">{day.error}</p>
-  if (sales.data === null) return <p>Loading…</p>
-  if (!day.data) return <OpenDay settings={settings} done={() => { day.reload(); sales.reload() }} />
+  if (state.error) return <p className="bad">{state.error}</p>
+  if (!state.data) return <p>Loading…</p>
+  const { d, list } = state.data
+  if (!d) return <OpenDay settings={settings} done={state.reload} />
+
+  const scopeToggle = canSeeAll && (
+    <div className="tabs noprint">
+      <button type="button" className={scope === 'day' ? 'pri' : ''} onClick={() => setScope('day')}>Open day</button>
+      <button type="button" className={scope === 'all' ? 'pri' : ''} onClick={() => setScope('all')}>All sales</button>
+    </div>
+  )
 
   return (
     <>
-      <p className="lcd">{naira(price)} <small>per kg · day {day.data.day}</small></p>
+      <p className="lcd">{naira(price)} <small>per kg · day {d.day}</small></p>
       <Form title="New sale" button="Save sale" onSubmit={async f => {
         const sale = await rpc('record_sale', {
           p_id: pending.current, p_customer: f.customer, p_phone: f.phone, p_kg: kilos,
           p_discount: Number(discount), p_method: method, p_ref: f.ref || '',
         })
         pending.current = crypto.randomUUID()
-        setReceipt(sale); setQty(''); setDiscount(''); setMethod('cash'); sales.reload()
+        showReceipt(sale); setQty(''); setDiscount(''); setMethod('cash'); state.reload()
       }}>
         <div className="row">
           <Field label="Customer name" name="customer" placeholder="Walk-in" />
@@ -64,26 +84,20 @@ export default function Sell({ settings, profile }) {
         <Facts rows={[['Gas to fill', kg(kilos)], ['Customer pays', naira(pays)]]} />
       </Form>
 
-      {receipt && (
-        <section className="card receipt">
-          <h2>{settings.station_name}</h2>
-          <Facts rows={[['Receipt', receipt.ref], ['Date', `${receipt.day} ${time(receipt.created_at)}`], ['Customer', receipt.customer_name],
-            ['Gas', kg(receipt.kg)], ['Price per kg', naira(receipt.price_per_kg)], ['Discount', naira(receipt.discount)],
-            ['Total paid', naira(receipt.total)], ['Payment', receipt.pay_method], ['Served by', profile.full_name]]} />
-          <button type="button" onClick={() => window.print()}>Print receipt</button>
-        </section>
-      )}
+      <Receipt ref={receiptRef} receipt={receipt} stationName={settings.station_name} servedBy={profile.full_name} onClose={() => setReceipt(null)} />
 
-      <section className="card">
-        <h2>Sales for the open day</h2>
-        <Table head={['Ref', 'Time', 'Customer', 'Kg', 'Total', 'Paid by', '']}
-          rows={sales.data.map(s => [s.ref, time(s.created_at), s.customer_name, kg(s.kg), naira(s.total), s.pay_method,
-            s.reversed_at ? <span className="bad">Reversed: {s.reverse_reason}</span>
-              : profile.role === 'admin' && <Act done={sales.reload} run={async () => {
-                const why = prompt(`Reason for reversing ${s.ref}`)
-                if (why) await rpc('reverse_sale', { p_id: s.id, p_reason: why })
-              }}>Reverse</Act>])} />
-      </section>
+      <SalesSection
+        title={scope === 'all' ? 'All sales' : 'Sales for the open day'}
+        sales={list}
+        profile={profile}
+        showDate={scope === 'all'}
+        headerExtra={scopeToggle}
+        onView={showReceipt}
+        onReload={deletedId => {
+          if (deletedId && receipt?.id === deletedId) setReceipt(null)
+          state.reload()
+        }}
+      />
     </>
   )
 }

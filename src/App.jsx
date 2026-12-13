@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { supabase } from './supabase'
-import { useLoad } from './lib'
+import { naira, useLoad } from './lib'
 import { Form, Field } from './ui'
 import Sell from './screens/Sell'
 import Close from './screens/Close'
@@ -13,9 +13,9 @@ import Admin from './screens/Admin'
 const TABS = {
   operator: ['Sell', 'Expenses', 'Close day'],
   accountant: ['Dashboard', 'Accounts', 'Expenses', 'Purchases'],
-  admin: ['Dashboard', 'Sell', 'Expenses', 'Purchases', 'Accounts', 'Close day', 'Settings'],
+  admin: ['Dashboard', 'Sell', 'Expenses', 'Purchases', 'Accounts', 'Close day', 'Admin'],
 }
-const SCREENS = { Sell, 'Close day': Close, Expenses, Purchases, Dashboard, Accounts, Settings: Admin }
+const SCREENS = { Sell, 'Close day': Close, Expenses, Purchases, Dashboard, Accounts, Admin }
 
 export default function App() {
   const [session, setSession] = useState(undefined)
@@ -44,6 +44,8 @@ export default function App() {
 
 function Station({ userId }) {
   const [tab, setTab] = useState(null)
+  const [alertTick, setAlertTick] = useState(0)
+  const [pendingExpenses, setPendingExpenses] = useState([])
   const me = useLoad(async () => {
     const p = await supabase.from('profiles').select('*').eq('id', userId)
     if (p.error) throw new Error(p.error.message)
@@ -53,6 +55,26 @@ function Station({ userId }) {
     if (s.error) throw new Error(s.error.message)
     return { profile, settings: s.data[0] }
   })
+
+  const role = me.data?.profile?.role
+  useEffect(() => {
+    if (role !== 'admin') return
+    let live = true
+    const loadAlerts = async () => {
+      const { data } = await supabase.from('expenses').select('*').eq('status', 'waiting').order('id', { ascending: false })
+      if (live && Array.isArray(data)) setPendingExpenses(data)
+    }
+    loadAlerts()
+    const onChange = () => setAlertTick(x => x + 1)
+    window.addEventListener('storage', onChange)
+    window.addEventListener('lpg-db-change', onChange)
+    return () => {
+      live = false
+      window.removeEventListener('storage', onChange)
+      window.removeEventListener('lpg-db-change', onChange)
+    }
+  }, [role, alertTick, tab])
+
   const signOut = <button type="button" className="small noprint" onClick={() => supabase.auth.signOut()}>Sign out</button>
   if (me.error) return <main><p className="bad">{me.error}</p>{signOut}</main>
   if (!me.data) return <main>Loading…</main>
@@ -61,11 +83,28 @@ function Station({ userId }) {
   const tabs = TABS[profile.role]
   const current = tabs.includes(tab) ? tab : tabs[0]
   const Screen = SCREENS[current]
+  const reloadAlerts = () => setAlertTick(x => x + 1)
+
   return (
     <main>
       <header><div><h1>{settings.station_name}</h1><span className="mute">{profile.full_name} · {profile.role}</span></div>{signOut}</header>
-      <nav className="noprint">{tabs.map(t => <button key={t} aria-current={t === current ? 'page' : undefined} onClick={() => setTab(t)}>{t}</button>)}</nav>
-      <Screen key={current} profile={profile} settings={settings} reloadSettings={me.reload} />
+      <nav className="noprint">
+        {tabs.map(t => (
+          <button key={t} aria-current={t === current ? 'page' : undefined} onClick={() => setTab(t)}>
+            {t}
+            {t === 'Admin' && pendingExpenses.length > 0 && <span className="count">{pendingExpenses.length}</span>}
+          </button>
+        ))}
+      </nav>
+      {profile.role === 'admin' && pendingExpenses.length > 0 && current !== 'Admin' && (
+        <div className="notice noprint" role="status">
+          <div>
+            <strong>Expense notification:</strong> {pendingExpenses.length} expense{pendingExpenses.length === 1 ? '' : 's'} waiting for approval ({pendingExpenses[0].description} · {naira(pendingExpenses[0].amount)}{pendingExpenses.length > 1 ? ` +${pendingExpenses.length - 1} more` : ''})
+          </div>
+          <button type="button" className="pri small" onClick={() => setTab('Admin')}>Approve in Admin</button>
+        </div>
+      )}
+      <Screen key={current} profile={profile} settings={settings} reloadSettings={me.reload} reloadAlerts={reloadAlerts} goToAdmin={() => setTab('Admin')} />
     </main>
   )
 }

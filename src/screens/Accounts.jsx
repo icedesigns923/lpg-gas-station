@@ -1,22 +1,28 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { supabase } from '../supabase'
 import { rpc, all, useLoad, naira, kg, today, downloadCsv } from '../lib'
-import { Form, Field, Num, Facts, Table, Act } from '../ui'
+import { Form, Field, Num, Facts, Table, Act, Receipt, SalesSection } from '../ui'
 
-export default function Accounts({ profile }) {
+export default function Accounts({ profile, settings }) {
   const [from, setFrom] = useState(today().slice(0, 8) + '01')
   const [to, setTo] = useState(today())
+  const [receipt, setReceipt] = useState(null)
+  const receiptRef = useRef(null)
   const data = useLoad(async () => ({
     pl: await rpc('profit_loss', { p_from: from, p_to: to }),
     book: await all(() => supabase.rpc('cashbook', { p_from: from, p_to: to })),
-    sales: await all(() => supabase.from('sales').select('id,ref,day,customer_name,kg,total,pay_method,pay_ref,confirmed_at,reversed_at,reverse_reason')
-      .gte('day', from).lte('day', to).order('created_at')),
+    sales: await all(() => supabase.from('sales').select('id,ref,day,created_at,customer_name,phone,kg,price_per_kg,discount,total,pay_method,pay_ref,confirmed_at,reversed_at,reverse_reason')
+      .gte('day', from).lte('day', to).order('created_at', { ascending: false })),
     days: await all(() => supabase.from('days').select('*').gte('day', from).lte('day', to).order('day', { ascending: false })),
   }), [from, to])
   if (data.error) return <p className="bad">{data.error}</p>
   const d = data.data
   const unconfirmed = d?.sales.filter(s => s.pay_method !== 'cash' && !s.confirmed_at && !s.reversed_at) || []
   const sum = k => d.book.reduce((t, r) => t + Number(r[k]), 0)
+  const showReceipt = sale => {
+    setReceipt(sale)
+    requestAnimationFrame(() => receiptRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }))
+  }
 
   return (
     <>
@@ -25,6 +31,7 @@ export default function Accounts({ profile }) {
         <Field label="To" type="date" value={to} onChange={e => setTo(e.target.value)} />
         <button type="button" onClick={() => window.print()}>Print or save as PDF</button>
       </div>
+      <Receipt ref={receiptRef} receipt={receipt} stationName={settings.station_name} onClose={() => setReceipt(null)} />
       {!d ? <p>Loading…</p> : <>
         <section className="card">
           <h2>Profit and loss, {from} to {to}</h2>
@@ -44,8 +51,18 @@ export default function Accounts({ profile }) {
           <Table empty="Nothing waiting." head={['Date', 'Ref', 'Amount', 'Payment reference', '']}
             rows={unconfirmed.map(s => [s.day, s.ref, naira(s.total), `${s.pay_method} ${s.pay_ref}`,
               <Act done={data.reload} run={() => rpc('confirm_payment', { p_id: s.id })}>Confirm</Act>])} />
-          <button type="button" className="noprint" onClick={() => downloadCsv(`sales ${from} to ${to}`, d.sales)}>Download all sales for Excel</button>
         </section>
+        <SalesSection
+          title="Sales"
+          sales={d.sales}
+          profile={profile}
+          onView={showReceipt}
+          onReload={deletedId => {
+            if (deletedId && receipt?.id === deletedId) setReceipt(null)
+            data.reload()
+          }}
+          footer={<button type="button" className="noprint" onClick={() => downloadCsv(`sales ${from} to ${to}`, d.sales)}>Download all sales for Excel</button>}
+        />
         <section className="card">
           <h2>Daily closings</h2>
           <Table head={['Day', 'Cash expected', 'Cash counted', 'Cash over or short', 'Unexplained gas', 'Stock variance']}

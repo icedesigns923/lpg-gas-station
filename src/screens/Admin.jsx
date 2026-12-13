@@ -1,19 +1,68 @@
+import { useState } from 'react'
 import { supabase } from '../supabase'
-import { rpc, all, useLoad } from '../lib'
+import { rpc, all, useLoad, naira } from '../lib'
 import { Form, Field, Num, Select, Table } from '../ui'
 
 const blank = v => (v === '' ? null : Number(v))
 
-export default function Admin({ settings, reloadSettings }) {
+export default function Admin({ settings, reloadSettings, reloadAlerts }) {
   const users = useLoad(() => all(() => supabase.from('profiles').select('*').order('full_name')))
+  const pending = useLoad(() => all(() => supabase.from('expenses').select('*').eq('status', 'waiting').order('id', { ascending: false })))
   const log = useLoad(async () => {
     const { data, error } = await supabase.from('audit_log').select('*').order('id', { ascending: false }).limit(100)
     if (error) throw new Error(error.message)
     return data
   })
+  const [busyId, setBusyId] = useState(null)
+  const [decideError, setDecideError] = useState('')
+
   const who = id => users.data?.find(u => u.id === id)?.full_name || 'system'
+
+  const decideExpense = async (id, approve) => {
+    setBusyId(id)
+    setDecideError('')
+    try {
+      await rpc('decide_expense', { p_id: id, p_approve: approve })
+      pending.reload()
+      log.reload()
+      reloadAlerts?.()
+    } catch (err) {
+      setDecideError(err.message)
+    }
+    setBusyId(null)
+  }
+
   return (
     <>
+      <section className="card">
+        <div className="split">
+          <h2>Expense approvals ({pending.data?.length || 0})</h2>
+          {pending.data?.length > 0 && <span className="bad">Waiting for admin decision</span>}
+        </div>
+        {pending.error && <p className="bad">{pending.error}</p>}
+        {decideError && <p className="bad" role="alert">{decideError}</p>}
+        <Table
+          empty="No expenses waiting for approval."
+          head={['Recorded', 'Requested by', 'For', 'Type', 'From', 'Amount', 'Decision']}
+          rows={(pending.data || []).map(e => [
+            e.created_at.slice(0, 10),
+            who(e.created_by),
+            e.description,
+            e.category,
+            e.paid_from,
+            naira(e.amount),
+            <span className="pair">
+              <button type="button" className="pri" disabled={busyId === e.id} onClick={() => decideExpense(e.id, true)}>
+                {busyId === e.id ? 'Saving…' : 'Approve'}
+              </button>
+              <button type="button" className="danger" disabled={busyId === e.id} onClick={() => decideExpense(e.id, false)}>
+                Reject
+              </button>
+            </span>,
+          ])}
+        />
+      </section>
+
       <Form key={JSON.stringify(settings)} title="Station settings" button="Save settings" onSubmit={async f => {
         await rpc('save_settings', {
           p_name: f.name, p_price: Number(f.price), p_totalizer: f.totalizer === 'yes', p_tolerance: Number(f.tolerance),

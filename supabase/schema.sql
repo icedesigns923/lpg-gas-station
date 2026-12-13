@@ -150,7 +150,12 @@ begin
 end $$;
 
 create function no_delete() returns trigger language plpgsql as $$
-begin raise exception 'Records cannot be deleted'; end $$;
+begin
+  if tg_table_name = 'sales' and current_setting('app.allow_sale_delete', true) = '1' then
+    return old;
+  end if;
+  raise exception 'Records cannot be deleted';
+end $$;
 
 do $$ declare t text; begin
   foreach t in array array['profiles','settings','days','sales','expenses','suppliers','deliveries','payments','adjustments'] loop
@@ -277,6 +282,45 @@ begin
   update sales s set reversed_at = now(), reversed_by = auth.uid(), reverse_reason = trim(p_reason)
   from days d where s.id = p_id and s.day = d.day and d.closed_at is null and s.reversed_at is null;
   if not found then raise exception 'Only a sale from the open day can be reversed, and only once'; end if;
+end $$;
+
+create function edit_sale(p_id uuid, p_customer text, p_phone text, p_kg numeric, p_price_per_kg numeric, p_discount numeric,
+  p_method text, p_ref text)
+returns json language plpgsql security definer set search_path = public as $$
+declare r sales; v_total numeric;
+begin
+  perform need('admin','accountant');
+  perform 1 from settings for update;
+  if p_kg is null or p_kg <= 0 then raise exception 'Enter the quantity of gas'; end if;
+  if p_price_per_kg is null or p_price_per_kg <= 0 then raise exception 'Enter a valid price per kg'; end if;
+  v_total := round(p_kg * p_price_per_kg, 2) - coalesce(p_discount, 0);
+  if coalesce(p_discount, 0) < 0 or v_total <= 0 then raise exception 'Check the discount'; end if;
+  if p_method <> 'cash' and coalesce(trim(p_ref), '') = '' then raise exception 'Enter the payment reference'; end if;
+  update sales set
+    customer_name = coalesce(nullif(trim(p_customer), ''), 'Walk-in'),
+    phone = coalesce(trim(p_phone), ''),
+    kg = p_kg,
+    price_per_kg = p_price_per_kg,
+    discount = coalesce(p_discount, 0),
+    total = v_total,
+    pay_method = p_method,
+    pay_ref = case when p_method = 'cash' then '' else trim(p_ref) end,
+    confirmed_at = case when p_method = 'cash' then null else confirmed_at end,
+    confirmed_by = case when p_method = 'cash' then null else confirmed_by end
+  where id = p_id
+  returning * into r;
+  if not found then raise exception 'Sale not found'; end if;
+  return to_jsonb(r) - 'cost_per_kg';
+end $$;
+
+create function delete_sale(p_id uuid)
+returns void language plpgsql security definer set search_path = public as $$
+begin
+  perform need('admin','accountant');
+  perform 1 from settings for update;
+  perform set_config('app.allow_sale_delete', '1', true);
+  delete from sales where id = p_id;
+  if not found then raise exception 'Sale not found'; end if;
 end $$;
 
 create function confirm_payment(p_id uuid)

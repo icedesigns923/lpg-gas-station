@@ -12,7 +12,11 @@ label{display:grid;gap:4px;font-size:.875rem;font-weight:500}
 input,select,button{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:5px;padding:10px 12px;min-width:0;width:100%}
 button{cursor:pointer;font-weight:600}button:disabled{opacity:.6}
 .pri,nav [aria-current]{background:var(--accent);color:var(--on);border-color:var(--accent)}
-.small,.pair button,td button{width:auto;padding:5px 10px;font-size:.875rem}.pair{display:flex;gap:6px}
+.small,.pair button,td button{width:auto;padding:5px 10px;font-size:.875rem}.pair{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.danger{color:var(--bad);border-color:var(--bad)}
+.split{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;align-items:center}
+.notice{background:color-mix(in srgb,var(--accent) 10%,var(--card));border:1px solid var(--accent);border-radius:6px;padding:12px 16px;display:flex;justify-content:space-between;gap:12px;align-items:center;flex-wrap:wrap}
+.count{display:inline-block;margin-left:6px;padding:1px 6px;border-radius:4px;background:var(--bad);color:#fff;font-size:.75rem;font-weight:700;vertical-align:middle}
 :focus-visible{outline:3px solid var(--accent);outline-offset:2px}
 nav{display:grid;gap:6px;grid-template-columns:repeat(auto-fit,minmax(110px,1fr))}
 dl{margin:0}dl div{display:flex;justify-content:space-between;gap:12px;padding-block:3px}dd{margin:0;font-weight:600;text-align:right;font-variant-numeric:tabular-nums}
@@ -21,9 +25,18 @@ dl{margin:0}dl div{display:flex;justify-content:space-between;gap:12px;padding-b
 th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line);white-space:nowrap}
 pre{font-size:.75rem;max-width:320px;overflow:auto}
 .bar{display:grid;grid-template-columns:5rem 1fr auto;gap:8px;align-items:center;font-size:.875rem}.bar i{height:14px;background:var(--accent)}
+.kpis{display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(210px,1fr))}
+.kpi{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:14px 16px;display:grid;gap:4px}
+.kpi span{font-size:.825rem;color:var(--mute);font-weight:500}
+.kpi strong{font-size:1.35rem;font-variant-numeric:tabular-nums}
+.kpi small{font-size:.8rem;color:var(--mute)}
+.tabs{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.tabs button{width:auto;padding:7px 12px;font-size:.875rem}
+.receipt{max-width:420px;border-style:dashed}
 @media print{
   :root{--bg:#fff;--card:#fff;--fg:#000;--mute:#333;--line:#ccc}
   header,nav,form,button,.noprint{display:none!important}
   .scroll{overflow:visible}th,td{white-space:normal}
-  main:has(.receipt)>:not(.receipt){display:none}
+  main:has(.receipt)>:not(.receipt):not(:has(.receipt)){display:none}
+  .receipt{border:none;max-width:340px;margin:0 auto;padding:0}
 }
