@@ -3,7 +3,7 @@ import { createClient } from '@supabase/supabase-js'
 const url = import.meta.env.VITE_SUPABASE_URL
 const key = import.meta.env.VITE_SUPABASE_ANON_KEY
 
-// MOCKED — in-memory Supabase fallback when VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY are not set
+// DEMO database kept in this browser only. Used when VITE_DEMO_MODE=true and no Supabase keys are set.
 function createMockSupabase() {
   const lagosDate = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Lagos' }).format(new Date())
   const nowIso = () => new Date().toISOString()
@@ -36,6 +36,7 @@ function createMockSupabase() {
     deliveries: [],
     payments: [],
     adjustments: [],
+    corrections: [],
     audit_log: [],
   })
 
@@ -155,6 +156,8 @@ function createMockSupabase() {
     saveDb()
   }
 
+  const latestCorrection = saleId => db.corrections.filter(c => c.sale_id === saleId).sort((a, b) => b.id - a.id)[0]
+
   const bookStock = () => {
     const s = db.settings[0]
     const approvedDeliveries = db.deliveries
@@ -168,7 +171,14 @@ function createMockSupabase() {
     const openSold = db.sales
       .filter(x => openDays.has(x.day) && x.reversed_at == null)
       .reduce((acc, x) => acc + Number(x.kg), 0)
-    return Number(s.opening_stock_kg) + approvedDeliveries + adj - closedUsed - openSold
+    const corrected = db.corrections
+      .filter(c => {
+        const sale = db.sales.find(x => x.id === c.sale_id)
+        const day = db.days.find(d => d.day === sale?.day)
+        return day && day.closing_meter == null
+      })
+      .reduce((acc, c) => acc + Number(c.kg_delta), 0)
+    return Number(s.opening_stock_kg) + approvedDeliveries + adj - closedUsed - openSold - corrected
   }
 
   const supplierBalances = () => {
@@ -189,9 +199,11 @@ function createMockSupabase() {
   const profitLoss = (p_from, p_to) => {
     need('admin', 'accountant')
     const validSales = db.sales.filter(s => s.reversed_at == null && s.day >= p_from && s.day <= p_to)
-    const revenue = validSales.reduce((acc, s) => acc + Number(s.total), 0)
-    const kg = validSales.reduce((acc, s) => acc + Number(s.kg), 0)
-    const cost_of_gas = Math.round(validSales.reduce((acc, s) => acc + Number(s.kg) * Number(s.cost_per_kg), 0) * 100) / 100
+    const fixes = db.corrections.filter(c => c.day >= p_from && c.day <= p_to)
+    const plus = k => fixes.reduce((acc, c) => acc + Number(c[k]), 0)
+    const revenue = validSales.reduce((acc, s) => acc + Number(s.total), 0) + plus('total_delta')
+    const kg = validSales.reduce((acc, s) => acc + Number(s.kg), 0) + plus('kg_delta')
+    const cost_of_gas = Math.round((validSales.reduce((acc, s) => acc + Number(s.kg) * Number(s.cost_per_kg), 0) + plus('cost_delta')) * 100) / 100
     const expenses = db.expenses
       .filter(e => e.status === 'approved' && e.day >= p_from && e.day <= p_to)
       .reduce((acc, e) => acc + Number(e.amount), 0)
@@ -216,6 +228,10 @@ function createMockSupabase() {
         cash: s.pay_method === 'cash' ? Number(s.total) : 0,
         bank: s.pay_method !== 'cash' ? Number(s.total) : 0,
       })
+    }
+    for (const c of db.corrections) {
+      const sale = db.sales.find(s => s.id === c.sale_id)
+      rows.push({ day: c.day, description: `Correction to ${sale?.ref}: ${c.reason}`, cash: Number(c.cash_delta), bank: Number(c.bank_delta) })
     }
     for (const e of db.expenses) {
       if (e.status !== 'approved') continue
@@ -380,104 +396,56 @@ function createMockSupabase() {
         logAudit('UPDATE', 'sales', prev, sale)
         return null
       }
-      case 'edit_sale': {
-        need('admin', 'accountant')
-        const sale = db.sales.find(s => s.id === args.p_id)
-        if (!sale) throw new Error('Sale not found')
-        const pKg = Number(args.p_kg)
-        const pricePerKg = Number(args.p_price_per_kg)
-        const discount = Number(args.p_discount || 0)
-        if (!pKg || pKg <= 0) throw new Error('Enter the quantity of gas')
-        if (!pricePerKg || pricePerKg <= 0) throw new Error('Enter a valid price per kg')
-        const total = Math.round(pKg * pricePerKg * 100) / 100 - discount
-        if (discount < 0 || total <= 0) throw new Error('Check the discount')
+      case 'correct_sale': {
+        need('admin')
+        const reason = (args.p_reason || '').trim()
+        if (!reason) throw new Error('A reason is required')
+        const sale = db.sales.find(s => s.id === args.p_id && s.reversed_at == null)
+        if (!sale) throw new Error('This sale was not found or has been reversed')
+        if (!db.days.some(d => d.day === sale.day && d.closed_at != null)) {
+          throw new Error('The day is still open: reverse the sale and record it again')
+        }
+        const kgNew = Number(args.p_kg)
+        if (args.p_kg == null || !(kgNew >= 0)) throw new Error('Enter the quantity of gas')
+        const old = latestCorrection(sale.id) || sale
+        const round = n => Math.round(n * 100) / 100
+        const discount = kgNew === 0 ? 0 : Number(args.p_discount || 0)
+        const total = kgNew === 0 ? 0 : round(kgNew * Number(sale.price_per_kg) - discount)
+        if (discount < 0 || (kgNew > 0 && total <= 0)) throw new Error('Check the discount')
         const method = args.p_method
-        if (!['cash', 'pos', 'transfer'].includes(method)) throw new Error('Invalid payment method')
-        const payRef = method === 'cash' ? '' : (args.p_ref || '').trim()
-        if (method !== 'cash' && !payRef) throw new Error('Enter the payment reference')
-
-        const prev = { ...sale }
-        sale.customer_name = (args.p_customer || '').trim() || 'Walk-in'
-        sale.phone = (args.p_phone || '').trim()
-        sale.kg = pKg
-        sale.price_per_kg = pricePerKg
-        sale.discount = discount
-        sale.total = total
-        sale.pay_method = method
-        sale.pay_ref = payRef
-        if (method === 'cash') {
+        const ref = method === 'cash' ? '' : (args.p_ref || '').trim()
+        if (kgNew > 0 && method !== 'cash' && !ref) throw new Error('Enter the payment reference')
+        if (kgNew === Number(old.kg) && total === Number(old.total) && method === old.pay_method && ref === old.pay_ref) {
+          throw new Error('Nothing has changed')
+        }
+        const cashOf = (m, t) => (m === 'cash' ? Number(t) : 0)
+        const bankOf = (m, t) => (m !== 'cash' ? Number(t) : 0)
+        const cash_delta = round(cashOf(method, total) - cashOf(old.pay_method, old.total))
+        const openDay = db.days.find(d => d.closed_at == null)
+        if (args.p_money_moved && cash_delta !== 0 && !openDay) {
+          throw new Error('Open the day before handing back or collecting cash')
+        }
+        const row = {
+          id: maxId(db.corrections) + 1, sale_id: sale.id, day: openDay ? openDay.day : todayStr,
+          created_at: nowIso(), created_by: uid(), reason, kg: kgNew, discount, total, pay_method: method, pay_ref: ref,
+          kg_delta: kgNew - Number(old.kg), total_delta: round(total - Number(old.total)),
+          cost_delta: round((kgNew - Number(old.kg)) * Number(sale.cost_per_kg)),
+          cash_delta, bank_delta: round(bankOf(method, total) - bankOf(old.pay_method, old.total)),
+          money_moved: Boolean(args.p_money_moved),
+        }
+        db.corrections.push(row)
+        if (total !== Number(old.total) || method !== old.pay_method || ref !== old.pay_ref) {
           sale.confirmed_at = null
           sale.confirmed_by = null
         }
-
-        const closedDay = db.days.find(d => d.day === sale.day && d.closed_at != null)
-        if (closedDay) {
-          const oldUsed = Number(closedDay.used_kg || 0)
-          const sold = db.sales
-            .filter(x => x.day === closedDay.day && x.reversed_at == null)
-            .reduce((acc, x) => acc + Number(x.kg), 0)
-          if (closedDay.closing_meter != null) {
-            closedDay.used_kg = Number(closedDay.closing_meter) - Number(closedDay.previous_meter ?? closedDay.opening_meter)
-            closedDay.unexplained_kg = closedDay.used_kg - Number(closedDay.test_kg || 0) - sold
-          } else {
-            closedDay.used_kg = sold + Number(closedDay.test_kg || 0)
-          }
-          closedDay.expected_stock_kg = Number(closedDay.expected_stock_kg) - (closedDay.used_kg - oldUsed)
-          const cashSales = db.sales
-            .filter(x => x.day === closedDay.day && x.pay_method === 'cash' && x.reversed_at == null)
-            .reduce((acc, x) => acc + Number(x.total), 0)
-          const cashExp = db.expenses
-            .filter(e => e.day === closedDay.day && e.paid_from === 'cash' && e.status === 'approved')
-            .reduce((acc, e) => acc + Number(e.amount), 0)
-          const cashPay = db.payments
-            .filter(p => p.day === closedDay.day && p.paid_from === 'cash')
-            .reduce((acc, p) => acc + Number(p.amount), 0)
-          closedDay.cash_expected = Number(closedDay.opening_float) + cashSales - cashExp - cashPay
-        }
-
-        logAudit('UPDATE', 'sales', prev, sale)
-        const { cost_per_kg: _hidden, ...pub } = sale
-        return pub
-      }
-      case 'delete_sale': {
-        need('admin', 'accountant')
-        const idx = db.sales.findIndex(s => s.id === args.p_id)
-        if (idx === -1) throw new Error('Sale not found')
-        const prev = { ...db.sales[idx] }
-        db.sales.splice(idx, 1)
-
-        const closedDay = db.days.find(d => d.day === prev.day && d.closed_at != null)
-        if (closedDay) {
-          const oldUsed = Number(closedDay.used_kg || 0)
-          const sold = db.sales
-            .filter(x => x.day === closedDay.day && x.reversed_at == null)
-            .reduce((acc, x) => acc + Number(x.kg), 0)
-          if (closedDay.closing_meter != null) {
-            closedDay.used_kg = Number(closedDay.closing_meter) - Number(closedDay.previous_meter ?? closedDay.opening_meter)
-            closedDay.unexplained_kg = closedDay.used_kg - Number(closedDay.test_kg || 0) - sold
-          } else {
-            closedDay.used_kg = sold + Number(closedDay.test_kg || 0)
-          }
-          closedDay.expected_stock_kg = Number(closedDay.expected_stock_kg) - (closedDay.used_kg - oldUsed)
-          const cashSales = db.sales
-            .filter(x => x.day === closedDay.day && x.pay_method === 'cash' && x.reversed_at == null)
-            .reduce((acc, x) => acc + Number(x.total), 0)
-          const cashExp = db.expenses
-            .filter(e => e.day === closedDay.day && e.paid_from === 'cash' && e.status === 'approved')
-            .reduce((acc, e) => acc + Number(e.amount), 0)
-          const cashPay = db.payments
-            .filter(p => p.day === closedDay.day && p.paid_from === 'cash')
-            .reduce((acc, p) => acc + Number(p.amount), 0)
-          closedDay.cash_expected = Number(closedDay.opening_float) + cashSales - cashExp - cashPay
-        }
-
-        logAudit('DELETE', 'sales', prev, null)
+        logAudit('INSERT', 'corrections', null, row)
         return null
       }
       case 'confirm_payment': {
         need('admin', 'accountant')
-        const sale = db.sales.find(s => s.id === args.p_id && s.pay_method !== 'cash' && s.confirmed_at == null && s.reversed_at == null)
-        if (!sale) throw new Error('This payment cannot be confirmed')
+        const sale = db.sales.find(s => s.id === args.p_id && s.confirmed_at == null && s.reversed_at == null)
+        const now = sale && (latestCorrection(sale.id) || sale)
+        if (!sale || now.pay_method === 'cash' || !(Number(now.total) > 0)) throw new Error('This payment cannot be confirmed')
         const prev = { ...sale }
         sale.confirmed_at = nowIso()
         sale.confirmed_by = uid()
@@ -650,7 +618,10 @@ function createMockSupabase() {
         const cashPay = db.payments
           .filter(p => p.day === d.day && p.paid_from === 'cash')
           .reduce((acc, p) => acc + Number(p.amount), 0)
-        const cash = Number(d.opening_float) + cashSales - cashExp - cashPay
+        const cashFix = db.corrections
+          .filter(c => c.day === d.day && c.money_moved)
+          .reduce((acc, c) => acc + Number(c.cash_delta), 0)
+        const cash = Number(d.opening_float) + cashSales - cashExp - cashPay + cashFix
 
         const prev = { ...d }
         d.closed_at = nowIso()
@@ -692,6 +663,10 @@ function createMockSupabase() {
           if (s.reversed_at != null) continue
           const m = s.day.slice(0, 7)
           monthMap.set(m, (monthMap.get(m) || 0) + Number(s.total))
+        }
+        for (const c of db.corrections) {
+          const m = c.day.slice(0, 7)
+          monthMap.set(m, (monthMap.get(m) || 0) + Number(c.total_delta))
         }
         const months = [...monthMap.entries()]
           .sort((a, b) => a[0].localeCompare(b[0]))
@@ -825,4 +800,5 @@ function createMockSupabase() {
   }
 }
 
-export const supabase = url && key ? createClient(url, key) : createMockSupabase()
+export const isDemo = !(url && key) && import.meta.env.VITE_DEMO_MODE === 'true'
+export const supabase = url && key ? createClient(url, key) : isDemo ? createMockSupabase() : null

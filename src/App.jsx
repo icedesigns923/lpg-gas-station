@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { supabase } from './supabase'
+import { supabase, isDemo } from './supabase'
 import { naira, useLoad } from './lib'
 import { Form, Field } from './ui'
 import Sell from './screens/Sell'
@@ -17,7 +17,15 @@ const TABS = {
 }
 const SCREENS = { Sell, 'Close day': Close, Expenses, Purchases, Dashboard, Accounts, Admin }
 
+const DemoBanner = () => isDemo
+  ? <div className="demo" role="alert">DEMO. Records are saved only in this browser and can be lost. Do not enter real sales.</div>
+  : null
+
 export default function App() {
+  return <><DemoBanner /><Gate /></>
+}
+
+function Gate() {
   const [session, setSession] = useState(undefined)
   useEffect(() => {
     if (!supabase) return

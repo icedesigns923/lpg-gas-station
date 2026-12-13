@@ -69,6 +69,29 @@ create table sales (
 );
 create index on sales (day);
 
+-- A fix to a sale whose day is already closed. The original sale and closing are never changed.
+-- Each row holds the corrected values and the difference from the previous version.
+create table corrections (
+  id bigint generated always as identity primary key,
+  sale_id uuid not null references sales,
+  day date not null,                  -- when the correction was made; the difference is booked here
+  created_at timestamptz not null default now(),
+  created_by uuid not null references profiles,
+  reason text not null check (reason <> ''),
+  kg numeric(12,3) not null check (kg >= 0),   -- 0 means the sale never happened
+  discount numeric(14,2) not null check (discount >= 0),
+  total numeric(14,2) not null check (total >= 0),
+  pay_method text not null check (pay_method in ('cash','pos','transfer')),
+  pay_ref text not null default '',
+  kg_delta numeric(12,3) not null,
+  total_delta numeric(14,2) not null,
+  cost_delta numeric(14,2) not null,
+  cash_delta numeric(14,2) not null,
+  bank_delta numeric(14,2) not null,
+  money_moved boolean not null default false,  -- cash was handed back or collected at the time
+  check (pay_method = 'cash' or pay_ref <> '' or kg = 0)
+);
+
 create table expenses (
   id bigint generated always as identity primary key,
   created_at timestamptz not null default now(),
@@ -150,15 +173,10 @@ begin
 end $$;
 
 create function no_delete() returns trigger language plpgsql as $$
-begin
-  if tg_table_name = 'sales' and current_setting('app.allow_sale_delete', true) = '1' then
-    return old;
-  end if;
-  raise exception 'Records cannot be deleted';
-end $$;
+begin raise exception 'Records cannot be deleted'; end $$;
 
 do $$ declare t text; begin
-  foreach t in array array['profiles','settings','days','sales','expenses','suppliers','deliveries','payments','adjustments'] loop
+  foreach t in array array['profiles','settings','days','sales','expenses','suppliers','deliveries','payments','adjustments','corrections'] loop
     execute format('create trigger audit after insert or update or delete on %I for each row execute function audit()', t);
     execute format('create trigger keep before delete on %I for each row execute function no_delete()', t);
   end loop;
@@ -188,6 +206,8 @@ create function book_stock() returns numeric language sql stable security define
     + coalesce((select sum(kg) from adjustments), 0)
     - coalesce((select sum(used_kg) from days where closed_at is not null), 0)
     - coalesce((select sum(s.kg) from sales s join days d using (day) where d.closed_at is null and s.reversed_at is null), 0)
+    - coalesce((select sum(c.kg_delta) from corrections c join sales s on s.id = c.sale_id
+                join days d on d.day = s.day where d.closing_meter is null), 0)
 $$;
 
 -- ---------- actions ----------
@@ -284,51 +304,58 @@ begin
   if not found then raise exception 'Only a sale from the open day can be reversed, and only once'; end if;
 end $$;
 
-create function edit_sale(p_id uuid, p_customer text, p_phone text, p_kg numeric, p_price_per_kg numeric, p_discount numeric,
-  p_method text, p_ref text)
-returns json language plpgsql security definer set search_path = public as $$
-declare r sales; v_total numeric;
-begin
-  perform need('admin','accountant');
-  perform 1 from settings for update;
-  if p_kg is null or p_kg <= 0 then raise exception 'Enter the quantity of gas'; end if;
-  if p_price_per_kg is null or p_price_per_kg <= 0 then raise exception 'Enter a valid price per kg'; end if;
-  v_total := round(p_kg * p_price_per_kg, 2) - coalesce(p_discount, 0);
-  if coalesce(p_discount, 0) < 0 or v_total <= 0 then raise exception 'Check the discount'; end if;
-  if p_method <> 'cash' and coalesce(trim(p_ref), '') = '' then raise exception 'Enter the payment reference'; end if;
-  update sales set
-    customer_name = coalesce(nullif(trim(p_customer), ''), 'Walk-in'),
-    phone = coalesce(trim(p_phone), ''),
-    kg = p_kg,
-    price_per_kg = p_price_per_kg,
-    discount = coalesce(p_discount, 0),
-    total = v_total,
-    pay_method = p_method,
-    pay_ref = case when p_method = 'cash' then '' else trim(p_ref) end,
-    confirmed_at = case when p_method = 'cash' then null else confirmed_at end,
-    confirmed_by = case when p_method = 'cash' then null else confirmed_by end
-  where id = p_id
-  returning * into r;
-  if not found then raise exception 'Sale not found'; end if;
-  return to_jsonb(r) - 'cost_per_kg';
-end $$;
-
-create function delete_sale(p_id uuid)
+-- Administrator only, for closed days. Open-day mistakes use reverse_sale and a new sale.
+create function correct_sale(p_id uuid, p_reason text, p_kg numeric, p_discount numeric, p_method text,
+  p_ref text, p_money_moved boolean default false)
 returns void language plpgsql security definer set search_path = public as $$
+declare s sales; prev corrections; d date; v_total numeric; v_disc numeric; v_ref text;
+  old_kg numeric; old_total numeric; old_method text; old_ref text; v_cash numeric; v_bank numeric;
 begin
-  perform need('admin','accountant');
+  perform need('admin');
   perform 1 from settings for update;
-  perform set_config('app.allow_sale_delete', '1', true);
-  delete from sales where id = p_id;
-  if not found then raise exception 'Sale not found'; end if;
+  if coalesce(trim(p_reason), '') = '' then raise exception 'A reason is required'; end if;
+  select * into s from sales where id = p_id and reversed_at is null;
+  if not found then raise exception 'This sale was not found or has been reversed'; end if;
+  if not exists(select 1 from days where day = s.day and closed_at is not null) then
+    raise exception 'The day is still open: reverse the sale and record it again';
+  end if;
+  if p_kg is null or p_kg < 0 then raise exception 'Enter the quantity of gas'; end if;
+  select * into prev from corrections where sale_id = p_id order by id desc limit 1;
+  old_kg := coalesce(prev.kg, s.kg); old_total := coalesce(prev.total, s.total);
+  old_method := coalesce(prev.pay_method, s.pay_method); old_ref := coalesce(prev.pay_ref, s.pay_ref);
+  v_disc := case when p_kg = 0 then 0 else coalesce(p_discount, 0) end;
+  v_total := case when p_kg = 0 then 0 else round(p_kg * s.price_per_kg, 2) - v_disc end;
+  if v_disc < 0 or (p_kg > 0 and v_total <= 0) then raise exception 'Check the discount'; end if;
+  v_ref := case when p_method = 'cash' then '' else coalesce(trim(p_ref), '') end;
+  if p_kg > 0 and p_method <> 'cash' and v_ref = '' then raise exception 'Enter the payment reference'; end if;
+  if p_kg = old_kg and v_total = old_total and p_method = old_method and v_ref = old_ref then
+    raise exception 'Nothing has changed';
+  end if;
+  v_cash := (case when p_method = 'cash' then v_total else 0 end) - (case when old_method = 'cash' then old_total else 0 end);
+  v_bank := (case when p_method <> 'cash' then v_total else 0 end) - (case when old_method <> 'cash' then old_total else 0 end);
+  select day into d from days where closed_at is null;
+  if coalesce(p_money_moved, false) and v_cash <> 0 and d is null then
+    raise exception 'Open the day before handing back or collecting cash';
+  end if;
+  insert into corrections(sale_id, day, created_by, reason, kg, discount, total, pay_method, pay_ref,
+    kg_delta, total_delta, cost_delta, cash_delta, bank_delta, money_moved)
+  values (p_id, coalesce(d, today()), auth.uid(), trim(p_reason), p_kg, v_disc, v_total, p_method, v_ref,
+    p_kg - old_kg, v_total - old_total, round((p_kg - old_kg) * s.cost_per_kg, 2), v_cash, v_bank,
+    coalesce(p_money_moved, false));
+  -- a changed payment has to be checked against the statement again
+  if v_total <> old_total or p_method <> old_method or v_ref <> old_ref then
+    update sales set confirmed_at = null, confirmed_by = null where id = p_id;
+  end if;
 end $$;
 
 create function confirm_payment(p_id uuid)
 returns void language plpgsql security definer set search_path = public as $$
 begin
   perform need('admin','accountant');
-  update sales set confirmed_at = now(), confirmed_by = auth.uid()
-  where id = p_id and pay_method <> 'cash' and confirmed_at is null and reversed_at is null;
+  update sales s set confirmed_at = now(), confirmed_by = auth.uid()
+  where s.id = p_id and s.confirmed_at is null and s.reversed_at is null
+    and coalesce((select c.pay_method from corrections c where c.sale_id = s.id order by c.id desc limit 1), s.pay_method) <> 'cash'
+    and coalesce((select c.total from corrections c where c.sale_id = s.id order by c.id desc limit 1), s.total) > 0;
   if not found then raise exception 'This payment cannot be confirmed'; end if;
 end $$;
 
@@ -444,6 +471,7 @@ begin
     + coalesce((select sum(total) from sales where day = d.day and pay_method = 'cash' and reversed_at is null), 0)
     - coalesce((select sum(amount) from expenses where day = d.day and paid_from = 'cash' and status = 'approved'), 0)
     - coalesce((select sum(amount) from payments where day = d.day and paid_from = 'cash'), 0)
+    + coalesce((select sum(cash_delta) from corrections where day = d.day and money_moved), 0)
   into cash;
   update days set closed_at = now(), closed_by = auth.uid(),
     closing_meter = case when s.has_totalizer then p_meter end, test_kg = coalesce(p_test_kg, 0),
@@ -464,6 +492,9 @@ begin
       case when s.pay_method = 'cash' then s.total else 0 end, case when s.pay_method <> 'cash' then s.total else 0 end
     from sales s where s.reversed_at is null
     union all
+    select c.day, 'Correction to ' || s.ref || ': ' || c.reason, c.cash_delta, c.bank_delta
+    from corrections c join sales s on s.id = c.sale_id
+    union all
     select e.day, e.category || ': ' || e.description,
       case when e.paid_from = 'cash' then -e.amount else 0 end, case when e.paid_from = 'bank' then -e.amount else 0 end
     from expenses e where e.status = 'approved'
@@ -478,13 +509,15 @@ end $$;
 
 create function profit_loss(p_from date, p_to date) returns json
 language plpgsql stable security definer set search_path = public as $$
-declare rev numeric; kg numeric; cost numeric; ex numeric; loss numeric;
+declare rev numeric; v_kg numeric; cost numeric; ex numeric; loss numeric;
 begin
   perform need('admin','accountant');
   select coalesce(sum(total),0), coalesce(sum(s.kg),0), coalesce(round(sum(s.kg * cost_per_kg),2),0)
-    into rev, kg, cost from sales s where reversed_at is null and day between p_from and p_to;
+    into rev, v_kg, cost from sales s where reversed_at is null and day between p_from and p_to;
+  select rev + coalesce(sum(total_delta),0), v_kg + coalesce(sum(kg_delta),0), cost + coalesce(sum(cost_delta),0)
+    into rev, v_kg, cost from corrections where day between p_from and p_to;
   select coalesce(sum(amount),0) into ex from expenses where status = 'approved' and day between p_from and p_to;
-  return json_build_object('revenue', rev, 'kg', kg, 'cost_of_gas', cost, 'gross_profit', rev - cost,
+  return json_build_object('revenue', rev, 'kg', v_kg, 'cost_of_gas', cost, 'gross_profit', rev - cost,
     'expenses', ex, 'net_profit', rev - cost - ex);
 end $$;
 
@@ -508,15 +541,17 @@ begin
         measured_kg - expected_stock_kg as variance from days where measured_kg is not null order by day desc limit 1) x),
     'supplier_owed', (select coalesce(sum(balance), 0) from supplier_balances()),
     'months', (select coalesce(json_agg(m order by m.month), '[]') from (
-        select to_char(day, 'YYYY-MM') as month, sum(total) as revenue from sales
-        where reversed_at is null and day >= date_trunc('month', today()) - interval '5 months' group by 1) m));
+        select to_char(day, 'YYYY-MM') as month, sum(total) as revenue from (
+          select day, total from sales where reversed_at is null
+          union all select day, total_delta from corrections) x
+        where day >= date_trunc('month', today()) - interval '5 months' group by 1) m));
 end $$;
 
 -- ---------- permissions ----------
 -- Note: transport cost is added to the supplier balance. If a separate haulier
 -- is paid, record them as their own supplier or as an expense instead.
 do $$ declare t text; begin
-  foreach t in array array['profiles','settings','days','sales','expenses','suppliers','deliveries','payments','adjustments','audit_log'] loop
+  foreach t in array array['profiles','settings','days','sales','expenses','suppliers','deliveries','payments','adjustments','corrections','audit_log'] loop
     execute format('alter table %I enable row level security', t);
     execute format('revoke all on %I from anon, authenticated', t);
     execute format('grant select on %I to authenticated', t);
@@ -536,6 +571,11 @@ create policy read on expenses for select to authenticated using (my_role() in (
 create policy read on suppliers for select to authenticated using (my_role() in ('admin','accountant'));
 create policy read on deliveries for select to authenticated using (my_role() in ('admin','accountant'));
 create policy read on payments for select to authenticated using (my_role() in ('admin','accountant'));
+create policy read on corrections for select to authenticated using (my_role() in ('admin','accountant'));
+-- operators must not see cost figures
+revoke select on corrections from authenticated;
+grant select (id, sale_id, day, created_at, created_by, reason, kg, discount, total, pay_method, pay_ref,
+  kg_delta, total_delta, cash_delta, bank_delta, money_moved) on corrections to authenticated;
 create policy read on adjustments for select to authenticated using (my_role() in ('admin','accountant'));
 create policy read on audit_log for select to authenticated using (my_role() = 'admin');
 

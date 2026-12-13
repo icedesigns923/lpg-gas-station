@@ -50,3 +50,17 @@ export function downloadCsv(name, rows) {
   a.click()
   URL.revokeObjectURL(a.href)
 }
+
+export const SALE_COLS = 'id,ref,day,created_at,customer_name,phone,kg,price_per_kg,discount,total,pay_method,pay_ref,confirmed_at,reversed_at,reverse_reason'
+const FIX_COLS = 'id,sale_id,day,created_at,reason,kg,discount,total,pay_method,pay_ref'
+
+// Shows each sale with its latest corrected values. Operators cannot read corrections.
+export async function withCorrections(sales, role) {
+  if (role === 'operator') return sales
+  const fixes = await all(() => supabase.from('corrections').select(FIX_COLS).order('id'))
+  const latest = new Map(fixes.map(f => [f.sale_id, f]))
+  return sales.map(s => {
+    const f = latest.get(s.id)
+    return f ? { ...s, kg: f.kg, discount: f.discount, total: f.total, pay_method: f.pay_method, pay_ref: f.pay_ref, corrected: f.reason } : s
+  })
+}

@@ -61,6 +61,22 @@ select fails($$select open_day(0,1025)$$,'already been closed');
 select eq(unexplained_kg,2,'meter gap'), eq(cash_expected,27000,'cash expected'), eq(expected_stock_kg,4165,'expected stock') from days;
 select eq((dashboard()->>'book_stock')::numeric,4165,'book stock after close');
 select fails($$select reverse_sale('11111111-1111-1111-1111-111111111111','late')$$,'open day');
+select fails($$select delete_sale('11111111-1111-1111-1111-111111111111')$$,'does not exist');
+select fails($$select correct_sale('11111111-1111-1111-1111-111111111111','',10,0,'cash','')$$,'reason');
+:op
+select fails($$select correct_sale('11111111-1111-1111-1111-111111111111','x',10,0,'cash','')$$,'permission');
+select fails($$select cost_delta from corrections$$,'permission denied');
+:admin
+-- transfer of 11,500 was wrong: it should have been 8 kg (9,100). Books change, the closing does not.
+select correct_sale('22222222-2222-2222-2222-222222222222','wrong kg',8,500,'transfer','T1');
+select eq(cash_expected,27000,'closing untouched'), eq(used_kg,25,'meter use untouched') from days;
+select eq((select count(*) from sales where id='22222222-2222-2222-2222-222222222222' and total=11500 and confirmed_at is null),1,'original kept, needs confirming again');
+select confirm_payment('22222222-2222-2222-2222-222222222222');
+select eq((select sum(bank) from cashbook(today(),today())),-385900,'bank after correction');
+select eq((profit_loss(today(),today())->>'revenue')::numeric,24100,'revenue after correction');
+select fails($$select correct_sale('22222222-2222-2222-2222-222222222222','again',8,500,'transfer','T1')$$,'Nothing has changed');
+select correct_sale('22222222-2222-2222-2222-222222222222','restore',10,500,'transfer','T1');
+select eq((profit_loss(today(),today())->>'revenue')::numeric,26500,'second correction nets out');
 select add_adjustment(-5,'Tank dip agreed');
 select eq((select sum(cash) from cashbook(today(),today())),7000,'cashbook cash');
 select eq((select sum(bank) from cashbook(today(),today())),-383500,'cashbook bank');

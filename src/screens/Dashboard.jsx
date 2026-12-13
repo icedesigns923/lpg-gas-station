@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react'
 import { supabase } from '../supabase'
-import { rpc, all, useLoad, naira, kg, today } from '../lib'
+import { rpc, all, useLoad, naira, kg, today, withCorrections, SALE_COLS } from '../lib'
 import { Facts, Table, Receipt, SalesSection } from '../ui'
 
 const PERIODS = [
@@ -29,13 +29,13 @@ export default function Dashboard({ settings, profile }) {
       rpc('supplier_balances'),
       rpc('current_day'),
       all(() => supabase.from('sales')
-        .select('id,ref,day,created_at,customer_name,phone,kg,price_per_kg,discount,total,pay_method,pay_ref,confirmed_at,reversed_at,reverse_reason')
+        .select(SALE_COLS)
         .gte('day', from).lte('day', to).order('created_at', { ascending: false })),
       all(() => supabase.from('expenses').select('*').order('id', { ascending: false })),
       all(() => supabase.from('deliveries').select('*').order('id', { ascending: false })),
       all(() => supabase.from('days').select('*').order('day', { ascending: false })),
     ])
-    return { dash, pl, suppliers, openDay, sales, expenses, deliveries, days }
+    return { dash, pl, suppliers, openDay, sales: await withCorrections(sales, profile.role), expenses, deliveries, days }
   }, [from, to])
 
   if (d.error) return <p className="bad">{d.error}</p>
@@ -46,7 +46,7 @@ export default function Dashboard({ settings, profile }) {
   const max = Math.max(1, ...months.map(x => x.revenue))
   const over = m && Math.abs(m.variance) > settings.stock_tolerance_kg
 
-  const activeSales = sales.filter(s => !s.reversed_at)
+  const activeSales = sales.filter(s => !s.reversed_at && Number(s.kg) > 0)
   const reversedSales = sales.filter(s => s.reversed_at)
   const cashSales = activeSales.filter(s => s.pay_method === 'cash')
   const posSales = activeSales.filter(s => s.pay_method === 'pos')
@@ -179,6 +179,7 @@ export default function Dashboard({ settings, profile }) {
       <SalesSection
         title="All sales"
         sales={sales}
+        openDay={openDay?.day}
         profile={profile}
         onView={showReceipt}
         onReload={deletedId => {
