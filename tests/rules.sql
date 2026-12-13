@@ -91,6 +91,49 @@ select add_adjustment(-5,'Tank dip agreed');
 select eq((select sum(cash) from cashbook(today(),today())),7000,'cashbook cash');
 select eq((select sum(bank) from cashbook(today(),today())),-383500,'cashbook bank');
 select eq((profit_loss(today(),today())->>'net_profit')::numeric, 26500-20250-3000, 'profit');
+-- products: a new open day on a fresh date
+reset role;
+set role authenticated;
+:admin
+select save_product(null,'Cylinder 12.5kg','item',30000,2,1,20000);
+select save_product(null,'Installation','service',5000,0);
+select add_purchase(1,1,today(),'C1',3,24000);
+select eq((select stock from json_to_recordset(product_list()) as x(id int, stock numeric) where id=1),1,'not stock until approved');
+select decide_purchase(1,true);
+select eq((select cost from json_to_recordset(product_list()) as x(id int, cost numeric) where id=1),23000,'average cost');
+select eq((select balance from supplier_balances()),722000,'supplier owed includes products');
+:op
+select fails($$select sell_product(gen_random_uuid(),1,1,'','cash','')$$,'Open the day');
+select eq((select count(*) from json_to_recordset(product_list()) as x(cost numeric) where cost is not null),0,'operator sees no cost');
+select fails($$select * from products$$,'permission denied');
+select fails($$select unit_cost from product_sales$$,'permission denied');
+select fails($$select save_product(null,'x','item',1,0)$$,'permission');
+select fails($$select decide_purchase(1,true)$$,'permission');
+reset role;
+-- move the closed test day back so that a new one can be opened
+set session_replication_role = replica;
+update days set day = day - 1; update sales set day = day - 1; update expenses set day = day - 1;
+update payments set day = day - 1; update corrections set day = day - 1;
+set session_replication_role = origin;
+set role authenticated;
+:op
+select open_day(1000,1025);
+select fails($$select sell_product(gen_random_uuid(),1,9,'','cash','')$$,'in stock');
+select sell_product('33333333-3333-3333-3333-333333333333',1,2,'','cash','');
+select sell_product('33333333-3333-3333-3333-333333333333',1,2,'','cash','');
+select sell_product('44444444-4444-4444-4444-444444444444',2,1,'','transfer','T9');
+:admin
+select eq((select stock from json_to_recordset(product_list()) as x(id int, stock numeric) where id=1),2,'sale takes stock once');
+select eq((profit_loss(today(),today())->>'product_revenue')::numeric,65000,'product revenue');
+select confirm_product_payment('44444444-4444-4444-4444-444444444444');
+select reverse_product_sale('33333333-3333-3333-3333-333333333333','returned');
+select eq((select stock from json_to_recordset(product_list()) as x(id int, stock numeric) where id=1),4,'reversal returns stock');
+select sell_product(gen_random_uuid(),1,1,'','cash','');
+select adjust_product(1,-1,'damaged');
+select fails($$select adjust_product(1,-10,'x')$$,'below zero');
+select close_day(31000,1025,0,null,'');
+select eq(cash_expected,31000,'drawer includes product cash') from days where day=today();
+
 reset role;
 select fails($$delete from sales$$,'cannot be deleted');
 select fails($$update audit_log set actor=null$$,'cannot be deleted');

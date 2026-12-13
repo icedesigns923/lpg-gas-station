@@ -7,7 +7,7 @@ deliveries and suppliers, cashbook, profit and loss, dashboard, staff roles and 
 
 **1. Database (supabase.com)**
 1. Create a project. Choose a strong database password and keep it safe.
-2. Open the SQL editor, run all of `supabase/schema.sql` once, then all of `supabase/002_reorder.sql` once.
+2. Open the SQL editor, run all of `supabase/schema.sql` once, then `supabase/002_reorder.sql` and `supabase/003_products.sql`, in that order, once each.
 3. In the Authentication settings, **turn off new user sign-ups** and set a minimum password length of 12.
 4. In Authentication > Users, add yourself with an email and password.
 5. In the SQL editor, make yourself administrator (use your email):
@@ -41,6 +41,10 @@ Close every day. Until a day is closed, new sales stay under that day's date.
 ## Stock purchases
 On Purchases, add a supplier, then set their cost per kg, record or upload deliveries, and set the reorder level.
 An administrator approves each delivery before it counts as stock.
+
+## Products and services
+Add cylinders, regulators, hoses or services on Products. Buy stock on Purchases; it counts after approval.
+Sell them on Sell while the day is open. A product sale can only be reversed while its day is open.
 
 ## Fixing a wrong sale
 Sales are never edited or deleted. While the day is open, the administrator reverses the sale and records it again.

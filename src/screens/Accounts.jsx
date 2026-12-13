@@ -14,11 +14,15 @@ export default function Accounts({ profile, settings }) {
     sales: await withCorrections(await all(() => supabase.from('sales').select(SALE_COLS)
       .gte('day', from).lte('day', to).order('created_at', { ascending: false })), profile.role),
     openDay: (await rpc('current_day'))?.day,
+    productSales: await all(() => supabase.from('product_sales').select('id,ref,day,total,pay_method,pay_ref,confirmed_at,reversed_at')
+      .gte('day', from).lte('day', to).order('created_at')),
     days: await all(() => supabase.from('days').select('*').gte('day', from).lte('day', to).order('day', { ascending: false })),
   }), [from, to])
   if (data.error) return <p className="bad">{data.error}</p>
   const d = data.data
   const unconfirmed = d?.sales.filter(s => s.pay_method !== 'cash' && !s.confirmed_at && !s.reversed_at && Number(s.total) > 0) || []
+  const goods = d?.productSales.filter(s => s.pay_method !== 'cash' && !s.confirmed_at && !s.reversed_at) || []
+  const waiting = [...unconfirmed.map(s => ({ ...s, fn: 'confirm_payment' })), ...goods.map(s => ({ ...s, fn: 'confirm_product_payment' }))]
   const sum = k => d.book.reduce((t, r) => t + Number(r[k]), 0)
   const showReceipt = sale => {
     setReceipt(sale)
@@ -36,7 +40,7 @@ export default function Accounts({ profile, settings }) {
       {!d ? <p>Loading…</p> : <>
         <section className="card">
           <h2>Profit and loss, {from} to {to}</h2>
-          <Facts rows={[['Sales', naira(d.pl.revenue)], ['Cost of gas sold', naira(-d.pl.cost_of_gas)], ['Gross profit', naira(d.pl.gross_profit)],
+          <Facts rows={[['Sales', naira(d.pl.revenue)], ['Cost of goods sold', naira(-d.pl.cost_of_gas)], ['Gross profit', naira(d.pl.gross_profit)],
             ['Approved expenses', naira(-d.pl.expenses)], ['Net profit or loss', naira(d.pl.net_profit), d.pl.net_profit < 0 ? 'bad' : 'ok']]} />
           <p className="mute">Estimate. It leaves out depreciation, tax and the value of gas losses.</p>
         </section>
@@ -50,8 +54,8 @@ export default function Accounts({ profile, settings }) {
           <h2>POS and transfers to confirm</h2>
           <p className="mute">Confirm only after you see the money on the bank or POS statement.</p>
           <Table empty="Nothing waiting." head={['Date', 'Ref', 'Amount', 'Payment reference', '']}
-            rows={unconfirmed.map(s => [s.day, s.ref, naira(s.total), `${s.pay_method} ${s.pay_ref}`,
-              <Act done={data.reload} run={() => rpc('confirm_payment', { p_id: s.id })}>Confirm</Act>])} />
+            rows={waiting.map(s => [s.day, s.ref, naira(s.total), `${s.pay_method} ${s.pay_ref}`,
+              <Act done={data.reload} run={() => rpc(s.fn, { p_id: s.id })}>Confirm</Act>])} />
         </section>
         <SalesSection
           title="Sales"

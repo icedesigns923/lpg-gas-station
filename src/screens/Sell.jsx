@@ -2,6 +2,7 @@ import { useRef, useState } from 'react'
 import { supabase } from '../supabase'
 import { rpc, all, useLoad, naira, kg, withCorrections, SALE_COLS as COLS } from '../lib'
 import { Form, Field, Num, Select, Facts, Receipt, SalesSection } from '../ui'
+import ProductSales from './ProductSales'
 
 export function OpenDay({ settings, done }) {
   return (
@@ -83,6 +84,8 @@ export default function Sell({ settings, profile }) {
       </Form>
 
       <Receipt ref={receiptRef} receipt={receipt} stationName={settings.station_name} servedBy={profile.full_name} onClose={() => setReceipt(null)} />
+
+      <ProductSales profile={profile} day={d.day} />
 
       <SalesSection
         title={scope === 'all' ? 'All sales' : 'Sales for the open day'}
