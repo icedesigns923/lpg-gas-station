@@ -1,0 +1,649 @@
+import { createClient } from '@supabase/supabase-js'
+
+const url = import.meta.env.VITE_SUPABASE_URL
+const key = import.meta.env.VITE_SUPABASE_ANON_KEY
+
+// MOCKED — in-memory Supabase fallback when VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY are not set
+function createMockSupabase() {
+  const lagosDate = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Africa/Lagos' }).format(new Date())
+  const nowIso = () => new Date().toISOString()
+
+  let saleSeq = 1
+  let nextExpenseId = 1
+  let nextSupplierId = 1
+  let nextDeliveryId = 1
+  let nextPaymentId = 1
+  let nextAdjustmentId = 1
+  let nextAuditId = 1
+
+  const db = {
+    profiles: [
+      { id: '00000000-0000-0000-0000-00000000000a', full_name: 'Station Admin', role: 'admin', active: true },
+      { id: '00000000-0000-0000-0000-00000000000b', full_name: 'Day Operator', role: 'operator', active: true },
+      { id: '00000000-0000-0000-0000-00000000000c', full_name: 'Station Accountant', role: 'accountant', active: true },
+    ],
+    settings: [
+      {
+        id: 1,
+        station_name: 'My gas station',
+        price_per_kg: 1200,
+        has_totalizer: false,
+        stock_tolerance_kg: 20,
+        opening_stock_kg: 2500,
+        opening_bank: 500000,
+        avg_cost_per_kg: 900,
+      },
+    ],
+    days: [],
+    sales: [],
+    expenses: [],
+    suppliers: [],
+    deliveries: [],
+    payments: [],
+    adjustments: [],
+    audit_log: [],
+  }
+
+  let currentSession = {
+    user: { id: db.profiles[0].id, email: 'admin@station.local' },
+  }
+  const listeners = new Set()
+  const notify = (event, session) => {
+    for (const cb of listeners) {
+      try { cb(event, session) } catch { /* ignore listener errors */ }
+    }
+  }
+
+  const uid = () => currentSession?.user?.id || null
+  const currentProfile = () => db.profiles.find(p => p.id === uid() && p.active) || null
+  const myRole = () => currentProfile()?.role || null
+  const need = (...roles) => {
+    const r = myRole()
+    if (!r || !roles.includes(r)) throw new Error('You do not have permission to do this')
+  }
+
+  const logAudit = (action, table_name, old_row, new_row) => {
+    db.audit_log.push({
+      id: nextAuditId++,
+      at: nowIso(),
+      actor: uid(),
+      action,
+      table_name,
+      old_row: old_row ? { ...old_row } : null,
+      new_row: new_row ? { ...new_row } : null,
+    })
+  }
+
+  const bookStock = () => {
+    const s = db.settings[0]
+    const approvedDeliveries = db.deliveries
+      .filter(d => d.status === 'approved')
+      .reduce((acc, d) => acc + Number(d.kg_received), 0)
+    const adj = db.adjustments.reduce((acc, a) => acc + Number(a.kg), 0)
+    const closedUsed = db.days
+      .filter(d => d.closed_at != null)
+      .reduce((acc, d) => acc + Number(d.used_kg || 0), 0)
+    const openDays = new Set(db.days.filter(d => d.closed_at == null).map(d => d.day))
+    const openSold = db.sales
+      .filter(x => openDays.has(x.day) && x.reversed_at == null)
+      .reduce((acc, x) => acc + Number(x.kg), 0)
+    return Number(s.opening_stock_kg) + approvedDeliveries + adj - closedUsed - openSold
+  }
+
+  const supplierBalances = () => {
+    need('admin', 'accountant')
+    return [...db.suppliers]
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map(u => {
+        const deliv = db.deliveries
+          .filter(d => d.supplier_id === u.id && d.status === 'approved')
+          .reduce((acc, d) => acc + Number(d.product_cost) + Number(d.transport_cost), 0)
+        const paid = db.payments
+          .filter(p => p.supplier_id === u.id)
+          .reduce((acc, p) => acc + Number(p.amount), 0)
+        return { id: u.id, name: u.name, balance: Number(u.opening_balance) + deliv - paid }
+      })
+  }
+
+  const profitLoss = (p_from, p_to) => {
+    need('admin', 'accountant')
+    const validSales = db.sales.filter(s => s.reversed_at == null && s.day >= p_from && s.day <= p_to)
+    const revenue = validSales.reduce((acc, s) => acc + Number(s.total), 0)
+    const kg = validSales.reduce((acc, s) => acc + Number(s.kg), 0)
+    const cost_of_gas = Math.round(validSales.reduce((acc, s) => acc + Number(s.kg) * Number(s.cost_per_kg), 0) * 100) / 100
+    const expenses = db.expenses
+      .filter(e => e.status === 'approved' && e.day >= p_from && e.day <= p_to)
+      .reduce((acc, e) => acc + Number(e.amount), 0)
+    return {
+      revenue,
+      kg,
+      cost_of_gas,
+      gross_profit: revenue - cost_of_gas,
+      expenses,
+      net_profit: revenue - cost_of_gas - expenses,
+    }
+  }
+
+  const cashbook = (p_from, p_to) => {
+    need('admin', 'accountant')
+    const rows = []
+    for (const s of db.sales) {
+      if (s.reversed_at != null) continue
+      rows.push({
+        day: s.day,
+        description: `${s.ref} sale (${s.pay_method})`,
+        cash: s.pay_method === 'cash' ? Number(s.total) : 0,
+        bank: s.pay_method !== 'cash' ? Number(s.total) : 0,
+      })
+    }
+    for (const e of db.expenses) {
+      if (e.status !== 'approved') continue
+      rows.push({
+        day: e.day,
+        description: `${e.category}: ${e.description}`,
+        cash: e.paid_from === 'cash' ? -Number(e.amount) : 0,
+        bank: e.paid_from === 'bank' ? -Number(e.amount) : 0,
+      })
+    }
+    for (const p of db.payments) {
+      const sup = db.suppliers.find(u => u.id === p.supplier_id)
+      const desc = (p.kind === 'deposit' ? 'Cash taken to bank, ' : `Paid ${sup?.name || ''}, `) + p.reference
+      rows.push({
+        day: p.day,
+        description: desc,
+        cash: p.paid_from === 'cash' ? -Number(p.amount) : 0,
+        bank: p.kind === 'deposit' ? Number(p.amount) : p.paid_from === 'bank' ? -Number(p.amount) : 0,
+      })
+    }
+    return rows
+      .filter(r => r.day >= p_from && r.day <= p_to)
+      .sort((a, b) => a.day.localeCompare(b.day) || a.description.localeCompare(b.description))
+  }
+
+  const runRpc = (name, args = {}) => {
+    const todayStr = lagosDate()
+    switch (name) {
+      case 'save_settings': {
+        need('admin')
+        const s = db.settings[0]
+        const started = db.days.length > 0
+        const openDay = db.days.find(d => d.closed_at == null)
+        if (started && openDay && Boolean(args.p_totalizer) !== Boolean(s.has_totalizer)) {
+          throw new Error('Close the day before changing the dispenser setting')
+        }
+        const prev = { ...s }
+        s.station_name = args.p_name
+        s.price_per_kg = Number(args.p_price)
+        s.has_totalizer = Boolean(args.p_totalizer)
+        s.stock_tolerance_kg = Number(args.p_tolerance)
+        if (!started) {
+          if (args.p_opening_stock != null) s.opening_stock_kg = Number(args.p_opening_stock)
+          if (args.p_opening_cost != null) s.avg_cost_per_kg = Number(args.p_opening_cost)
+          if (args.p_opening_bank != null) s.opening_bank = Number(args.p_opening_bank)
+        }
+        logAudit('UPDATE', 'settings', prev, s)
+        return null
+      }
+      case 'set_user': {
+        need('admin')
+        if (args.p_id === uid() && (args.p_role !== 'admin' || !args.p_active)) {
+          throw new Error('You cannot remove your own administrator access')
+        }
+        const p = db.profiles.find(x => x.id === args.p_id)
+        if (p) {
+          const prev = { ...p }
+          p.full_name = args.p_name
+          p.role = args.p_role
+          p.active = Boolean(args.p_active)
+          logAudit('UPDATE', 'profiles', prev, p)
+        }
+        return null
+      }
+      case 'current_day': {
+        need('admin', 'operator', 'accountant')
+        const d = db.days.find(x => x.closed_at == null)
+        return d ? { day: d.day, opening_meter: d.opening_meter } : null
+      }
+      case 'open_day': {
+        need('admin', 'operator')
+        const s = db.settings[0]
+        if (Number(s.price_per_kg) <= 0) throw new Error('The administrator must set the price per kg first')
+        if (db.days.some(d => d.closed_at == null)) throw new Error('A day is already open')
+        if (db.days.some(d => d.day === todayStr)) throw new Error('Today has already been closed')
+        const prev = [...db.days].sort((a, b) => b.day.localeCompare(a.day))[0]
+        if (s.has_totalizer) {
+          if (args.p_meter == null || Number.isNaN(Number(args.p_meter))) throw new Error('Enter the dispenser reading')
+          if (prev?.closing_meter != null && Number(args.p_meter) < Number(prev.closing_meter)) {
+            throw new Error('The reading is lower than the last closing reading')
+          }
+        }
+        const row = {
+          day: todayStr,
+          opened_at: nowIso(),
+          opened_by: uid(),
+          opening_float: Number(args.p_float),
+          previous_cash: prev?.cash_counted ?? null,
+          opening_meter: s.has_totalizer ? Number(args.p_meter) : null,
+          previous_meter: prev?.closing_meter ?? null,
+          closed_at: null,
+          closed_by: null,
+          closing_meter: null,
+          test_kg: null,
+          cash_counted: null,
+          measured_kg: null,
+          measurement_note: null,
+          used_kg: null,
+          unexplained_kg: null,
+          cash_expected: null,
+          expected_stock_kg: null,
+        }
+        db.days.push(row)
+        logAudit('INSERT', 'days', null, row)
+        return null
+      }
+      case 'record_sale': {
+        need('admin', 'operator')
+        const s = db.settings[0]
+        const existing = db.sales.find(x => x.id === args.p_id)
+        if (existing) {
+          if (existing.operator_id !== uid()) throw new Error('Duplicate sale ID')
+          const { cost_per_kg: _hidden, ...pub } = existing
+          return pub
+        }
+        const d = db.days.find(x => x.closed_at == null)
+        if (!d) throw new Error('Open the day before selling')
+        const pKg = Number(args.p_kg)
+        if (!pKg || pKg <= 0) throw new Error('Enter the quantity of gas')
+        const discount = Number(args.p_discount || 0)
+        const total = Math.round(pKg * Number(s.price_per_kg) * 100) / 100 - discount
+        if (discount < 0 || total <= 0) throw new Error('Check the discount')
+        const payRef = (args.p_ref || '').trim()
+        if (args.p_method !== 'cash' && !payRef) throw new Error('Enter the payment reference')
+        const row = {
+          id: args.p_id,
+          ref: 'S-' + String(saleSeq++).padStart(6, '0'),
+          day: d.day,
+          created_at: nowIso(),
+          operator_id: uid(),
+          customer_name: (args.p_customer || '').trim() || 'Walk-in',
+          phone: (args.p_phone || '').trim(),
+          kg: pKg,
+          price_per_kg: Number(s.price_per_kg),
+          discount,
+          total,
+          cost_per_kg: Number(s.avg_cost_per_kg),
+          pay_method: args.p_method,
+          pay_ref: payRef,
+          confirmed_at: null,
+          confirmed_by: null,
+          reversed_at: null,
+          reversed_by: null,
+          reverse_reason: null,
+        }
+        db.sales.push(row)
+        logAudit('INSERT', 'sales', null, row)
+        const { cost_per_kg: _hidden, ...pub } = row
+        return pub
+      }
+      case 'reverse_sale': {
+        need('admin')
+        const reason = (args.p_reason || '').trim()
+        if (!reason) throw new Error('A reason is required')
+        const openDay = db.days.find(d => d.closed_at == null)
+        const sale = db.sales.find(s => s.id === args.p_id && openDay && s.day === openDay.day && s.reversed_at == null)
+        if (!sale) throw new Error('Only a sale from the open day can be reversed, and only once')
+        const prev = { ...sale }
+        sale.reversed_at = nowIso()
+        sale.reversed_by = uid()
+        sale.reverse_reason = reason
+        logAudit('UPDATE', 'sales', prev, sale)
+        return null
+      }
+      case 'confirm_payment': {
+        need('admin', 'accountant')
+        const sale = db.sales.find(s => s.id === args.p_id && s.pay_method !== 'cash' && s.confirmed_at == null && s.reversed_at == null)
+        if (!sale) throw new Error('This payment cannot be confirmed')
+        const prev = { ...sale }
+        sale.confirmed_at = nowIso()
+        sale.confirmed_by = uid()
+        logAudit('UPDATE', 'sales', prev, sale)
+        return null
+      }
+      case 'add_expense': {
+        need('admin', 'operator', 'accountant')
+        const desc = (args.p_description || '').trim()
+        if (!desc || !(Number(args.p_amount) > 0)) throw new Error('Check the expense details')
+        const row = {
+          id: nextExpenseId++,
+          created_at: nowIso(),
+          created_by: uid(),
+          description: desc,
+          category: args.p_category,
+          amount: Number(args.p_amount),
+          paid_from: args.p_from,
+          status: 'waiting',
+          decided_by: null,
+          decided_at: null,
+          day: null,
+        }
+        db.expenses.push(row)
+        logAudit('INSERT', 'expenses', null, row)
+        return null
+      }
+      case 'decide_expense': {
+        need('admin')
+        const e = db.expenses.find(x => x.id === args.p_id && x.status === 'waiting')
+        if (!e) throw new Error('This expense was already decided')
+        const d = db.days.find(x => x.closed_at == null)
+        if (args.p_approve && e.paid_from === 'cash' && !d) {
+          throw new Error('Open the day before approving a cash expense')
+        }
+        const prev = { ...e }
+        e.status = args.p_approve ? 'approved' : 'rejected'
+        e.decided_by = uid()
+        e.decided_at = nowIso()
+        e.day = args.p_approve ? (d ? d.day : todayStr) : null
+        logAudit('UPDATE', 'expenses', prev, e)
+        return null
+      }
+      case 'add_supplier': {
+        need('admin', 'accountant')
+        const nameTrim = (args.p_name || '').trim()
+        if (!nameTrim) throw new Error('Enter the supplier name')
+        if (db.suppliers.some(s => s.name === nameTrim)) throw new Error('Supplier already exists')
+        const row = {
+          id: nextSupplierId++,
+          name: nameTrim,
+          phone: args.p_phone || '',
+          opening_balance: Number(args.p_opening_balance || 0),
+        }
+        db.suppliers.push(row)
+        logAudit('INSERT', 'suppliers', null, row)
+        return null
+      }
+      case 'add_delivery': {
+        need('admin', 'accountant')
+        if (args.p_date > todayStr) throw new Error('The delivery date is in the future')
+        const inv = (args.p_invoice || '').trim()
+        if (db.deliveries.some(d => d.supplier_id === Number(args.p_supplier) && d.invoice_no === inv)) {
+          throw new Error('Duplicate invoice number for this supplier')
+        }
+        const row = {
+          id: nextDeliveryId++,
+          supplier_id: Number(args.p_supplier),
+          delivered_on: args.p_date,
+          invoice_no: inv,
+          kg_invoiced: Number(args.p_kg_invoiced),
+          kg_received: Number(args.p_kg_received),
+          product_cost: Number(args.p_cost),
+          transport_cost: Number(args.p_transport || 0),
+          status: 'waiting',
+          created_by: uid(),
+          decided_by: null,
+          decided_at: null,
+        }
+        db.deliveries.push(row)
+        logAudit('INSERT', 'deliveries', null, row)
+        return null
+      }
+      case 'decide_delivery': {
+        need('admin')
+        const x = db.deliveries.find(d => d.id === args.p_id && d.status === 'waiting')
+        if (!x) throw new Error('This delivery was already decided')
+        if (args.p_approve) {
+          const s = db.settings[0]
+          const prevS = { ...s }
+          const onHand = Math.max(bookStock(), 0)
+          s.avg_cost_per_kg = (onHand * Number(s.avg_cost_per_kg) + Number(x.product_cost) + Number(x.transport_cost)) / (onHand + Number(x.kg_received))
+          logAudit('UPDATE', 'settings', prevS, s)
+        }
+        const prev = { ...x }
+        x.status = args.p_approve ? 'approved' : 'rejected'
+        x.decided_by = uid()
+        x.decided_at = nowIso()
+        logAudit('UPDATE', 'deliveries', prev, x)
+        return null
+      }
+      case 'add_payment': {
+        need('admin', 'accountant')
+        const d = db.days.find(x => x.closed_at == null)
+        if (args.p_from === 'cash' && !d) throw new Error('Open the day before paying out cash')
+        const row = {
+          id: nextPaymentId++,
+          day: d ? d.day : todayStr,
+          kind: args.p_kind,
+          supplier_id: args.p_supplier ?? null,
+          amount: Number(args.p_amount),
+          paid_from: args.p_from,
+          reference: (args.p_reference || '').trim(),
+          created_by: uid(),
+          created_at: nowIso(),
+        }
+        db.payments.push(row)
+        logAudit('INSERT', 'payments', null, row)
+        return null
+      }
+      case 'add_adjustment': {
+        need('admin')
+        const kgVal = Number(args.p_kg)
+        const reason = (args.p_reason || '').trim()
+        if (!kgVal || !reason) throw new Error('Enter quantity and reason')
+        const row = {
+          id: nextAdjustmentId++,
+          day: todayStr,
+          kg: kgVal,
+          reason,
+          approved_by: uid(),
+          created_at: nowIso(),
+        }
+        db.adjustments.push(row)
+        logAudit('INSERT', 'adjustments', null, row)
+        return null
+      }
+      case 'close_day': {
+        need('admin', 'operator')
+        const s = db.settings[0]
+        const d = db.days.find(x => x.closed_at == null)
+        if (!d) throw new Error('No day is open')
+        if (args.p_cash == null || Number(args.p_cash) < 0 || Number(args.p_test_kg || 0) < 0 || (args.p_measured_kg != null && Number(args.p_measured_kg) < 0)) {
+          throw new Error('Check the figures entered')
+        }
+        if (args.p_measured_kg != null && !(args.p_note || '').trim()) {
+          throw new Error('Say how the tank stock was measured')
+        }
+        const sold = db.sales
+          .filter(x => x.day === d.day && x.reversed_at == null)
+          .reduce((acc, x) => acc + Number(x.kg), 0)
+        let used
+        let gap = null
+        if (s.has_totalizer) {
+          if (args.p_meter == null || Number(args.p_meter) < Number(d.opening_meter)) {
+            throw new Error('Check the closing dispenser reading')
+          }
+          used = Number(args.p_meter) - Number(d.previous_meter ?? d.opening_meter)
+          gap = used - Number(args.p_test_kg || 0) - sold
+        } else {
+          used = sold + Number(args.p_test_kg || 0)
+        }
+        const stock = bookStock() + sold - used
+        const cashSales = db.sales
+          .filter(x => x.day === d.day && x.pay_method === 'cash' && x.reversed_at == null)
+          .reduce((acc, x) => acc + Number(x.total), 0)
+        const cashExp = db.expenses
+          .filter(e => e.day === d.day && e.paid_from === 'cash' && e.status === 'approved')
+          .reduce((acc, e) => acc + Number(e.amount), 0)
+        const cashPay = db.payments
+          .filter(p => p.day === d.day && p.paid_from === 'cash')
+          .reduce((acc, p) => acc + Number(p.amount), 0)
+        const cash = Number(d.opening_float) + cashSales - cashExp - cashPay
+
+        const prev = { ...d }
+        d.closed_at = nowIso()
+        d.closed_by = uid()
+        d.closing_meter = s.has_totalizer ? Number(args.p_meter) : null
+        d.test_kg = Number(args.p_test_kg || 0)
+        d.cash_counted = Number(args.p_cash)
+        d.measured_kg = args.p_measured_kg != null ? Number(args.p_measured_kg) : null
+        d.measurement_note = (args.p_note || '').trim()
+        d.used_kg = used
+        d.unexplained_kg = gap
+        d.cash_expected = cash
+        d.expected_stock_kg = stock
+        logAudit('UPDATE', 'days', prev, d)
+        return null
+      }
+      case 'cashbook':
+        return cashbook(args.p_from, args.p_to)
+      case 'profit_loss':
+        return profitLoss(args.p_from, args.p_to)
+      case 'supplier_balances':
+        return supplierBalances()
+      case 'dashboard': {
+        need('admin', 'accountant')
+        const lastMeasuredDay = [...db.days]
+          .filter(d => d.measured_kg != null)
+          .sort((a, b) => b.day.localeCompare(a.day))[0]
+        const last_measured = lastMeasuredDay
+          ? {
+              day: lastMeasuredDay.day,
+              measured_kg: lastMeasuredDay.measured_kg,
+              expected_stock_kg: lastMeasuredDay.expected_stock_kg,
+              variance: Number(lastMeasuredDay.measured_kg) - Number(lastMeasuredDay.expected_stock_kg),
+            }
+          : null
+        const supplier_owed = supplierBalances().reduce((acc, b) => acc + Number(b.balance), 0)
+        const monthMap = new Map()
+        for (const s of db.sales) {
+          if (s.reversed_at != null) continue
+          const m = s.day.slice(0, 7)
+          monthMap.set(m, (monthMap.get(m) || 0) + Number(s.total))
+        }
+        const months = [...monthMap.entries()]
+          .sort((a, b) => a[0].localeCompare(b[0]))
+          .slice(-6)
+          .map(([month, revenue]) => ({ month, revenue }))
+        return {
+          today: profitLoss(todayStr, todayStr),
+          book_stock: bookStock(),
+          last_measured,
+          supplier_owed,
+          months,
+        }
+      }
+      default:
+        throw new Error(`Unknown RPC: ${name}`)
+    }
+  }
+
+  const pickCols = (row, cols) => {
+    if (!cols || cols === '*') return { ...row }
+    const keys = cols.split(',').map(c => c.trim()).filter(Boolean)
+    const out = {}
+    for (const k of keys) out[k] = row[k]
+    return out
+  }
+
+  const makeQuery = (table) => {
+    const state = { cols: '*', filters: [], sort: null, lim: null, rng: null }
+    const builder = {
+      select(cols = '*') { state.cols = cols; return builder },
+      eq(col, val) { state.filters.push(r => r[col] === val); return builder },
+      gte(col, val) { state.filters.push(r => r[col] >= val); return builder },
+      lte(col, val) { state.filters.push(r => r[col] <= val); return builder },
+      order(col, opts = {}) { state.sort = { col, ascending: opts.ascending !== false }; return builder },
+      limit(n) { state.lim = n; return builder },
+      range(from, to) { state.rng = [from, to]; return builder },
+      then(resolve, reject) {
+        try {
+          const role = myRole()
+          let rows = [...(db[table] || [])]
+          if (table === 'profiles') {
+            rows = rows.filter(r => r.id === uid() || role === 'admin' || role === 'accountant')
+          } else if (table === 'settings') {
+            rows = role ? rows : []
+          } else if (table === 'days') {
+            rows = role === 'admin' || role === 'accountant' ? rows : []
+          } else if (table === 'sales') {
+            rows = role === 'admin' || role === 'accountant' ? rows : role === 'operator' ? rows.filter(r => r.operator_id === uid()) : []
+          } else if (table === 'expenses') {
+            rows = role === 'admin' || role === 'accountant' ? rows : role === 'operator' ? rows.filter(r => r.created_by === uid()) : []
+          } else if (table === 'audit_log') {
+            rows = role === 'admin' ? rows : []
+          } else {
+            rows = role === 'admin' || role === 'accountant' ? rows : []
+          }
+
+          for (const f of state.filters) rows = rows.filter(f)
+          if (state.sort) {
+            const { col, ascending } = state.sort
+            rows.sort((a, b) => {
+              const av = a[col], bv = b[col]
+              if (av === bv) return 0
+              const cmp = typeof av === 'number' && typeof bv === 'number'
+                ? av - bv
+                : String(av ?? '').localeCompare(String(bv ?? ''))
+              return ascending ? cmp : -cmp
+            })
+          }
+          if (state.rng) rows = rows.slice(state.rng[0], state.rng[1] + 1)
+          if (state.lim != null) rows = rows.slice(0, state.lim)
+          rows = rows.map(r => pickCols(r, state.cols))
+          return Promise.resolve({ data: rows, error: null }).then(resolve, reject)
+        } catch (e) {
+          return Promise.resolve({ data: null, error: { message: e.message } }).then(resolve, reject)
+        }
+      },
+    }
+    return builder
+  }
+
+  return {
+    auth: {
+      async getSession() {
+        return { data: { session: currentSession }, error: null }
+      },
+      onAuthStateChange(cb) {
+        listeners.add(cb)
+        return { data: { subscription: { unsubscribe: () => listeners.delete(cb) } } }
+      },
+      async signInWithPassword({ email }) {
+        const lower = (email || '').toLowerCase()
+        let userProfile = db.profiles.find(p => p.full_name.toLowerCase() === lower)
+        if (!userProfile) {
+          if (lower.includes('op')) userProfile = db.profiles.find(p => p.role === 'operator')
+          else if (lower.includes('acc')) userProfile = db.profiles.find(p => p.role === 'accountant')
+          else userProfile = db.profiles.find(p => p.role === 'admin') || db.profiles[0]
+        }
+        currentSession = { user: { id: userProfile.id, email: email || 'user@station.local' } }
+        notify('SIGNED_IN', currentSession)
+        return { data: { session: currentSession }, error: null }
+      },
+      async signOut() {
+        currentSession = null
+        notify('SIGNED_OUT', null)
+        return { error: null }
+      },
+    },
+    from(table) {
+      return makeQuery(table)
+    },
+    rpc(name, args) {
+      let rng = null
+      const builder = {
+        range(from, to) { rng = [from, to]; return builder },
+        then(resolve, reject) {
+          try {
+            let data = runRpc(name, args)
+            if (rng && Array.isArray(data)) data = data.slice(rng[0], rng[1] + 1)
+            return Promise.resolve({ data, error: null }).then(resolve, reject)
+          } catch (e) {
+            return Promise.resolve({ data: null, error: { message: e.message } }).then(resolve, reject)
+          }
+        },
+      }
+      return builder
+    },
+  }
+}
+
+export const supabase = url && key ? createClient(url, key) : createMockSupabase()
