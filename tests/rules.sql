@@ -77,6 +77,16 @@ select eq((profit_loss(today(),today())->>'revenue')::numeric,24100,'revenue aft
 select fails($$select correct_sale('22222222-2222-2222-2222-222222222222','again',8,500,'transfer','T1')$$,'Nothing has changed');
 select correct_sale('22222222-2222-2222-2222-222222222222','restore',10,500,'transfer','T1');
 select eq((profit_loss(today(),today())->>'revenue')::numeric,26500,'second correction nets out');
+select set_reorder(1000,5000);
+select set_supplier_price(1,1010);
+select fails($$select add_deliveries(1,'[{"date":"2026-01-01","invoice":"U1","kg_invoiced":10,"kg_received":10,"cost":100},{"date":"2026-01-02","invoice":"INV1","kg_invoiced":1,"kg_received":1,"cost":1}]')$$,'Delivery 2');
+select eq((select count(*) from deliveries),1,'bad upload saves nothing');
+select eq(add_deliveries(1,'[{"date":"2026-01-01","invoice":"U1","kg_invoiced":10,"kg_received":10,"cost":100}]'),1,'upload');
+select eq((select count(*) from deliveries where status='waiting'),1,'upload waits for approval');
+:op
+select fails($$select set_reorder(1,1)$$,'permission');
+select fails($$select add_deliveries(1,'[]')$$,'permission');
+:admin
 select add_adjustment(-5,'Tank dip agreed');
 select eq((select sum(cash) from cashbook(today(),today())),7000,'cashbook cash');
 select eq((select sum(bank) from cashbook(today(),today())),-383500,'cashbook bank');

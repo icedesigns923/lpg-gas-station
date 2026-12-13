@@ -504,6 +504,48 @@ function createMockSupabase() {
         logAudit('INSERT', 'suppliers', null, row)
         return null
       }
+      case 'set_reorder': {
+        need('admin')
+        const s = db.settings[0]
+        if (!(args.p_level >= 0) || !(args.p_qty >= 0)) throw new Error('Check the reorder figures')
+        const prev = { ...s }
+        s.reorder_level_kg = Number(args.p_level)
+        s.reorder_qty_kg = Number(args.p_qty)
+        logAudit('UPDATE', 'settings', prev, s)
+        return null
+      }
+      case 'set_supplier_price': {
+        need('admin', 'accountant')
+        const u = db.suppliers.find(x => x.id === args.p_id)
+        if (!u) throw new Error('Supplier not found')
+        if (!(args.p_price > 0)) throw new Error('Enter a price above zero')
+        const prev = { ...u }
+        u.price_per_kg = Number(args.p_price)
+        logAudit('UPDATE', 'suppliers', prev, u)
+        return null
+      }
+      case 'add_deliveries': {
+        need('admin', 'accountant')
+        const before = db.deliveries.length
+        const auditBefore = db.audit_log.length
+        args.p_rows.forEach((r, i) => {
+          try {
+            if (!(Number(r.kg_invoiced) > 0 && Number(r.kg_received) > 0 && Number(r.cost) > 0 && Number(r.transport || 0) >= 0 && r.date && String(r.invoice).trim())) {
+              throw new Error('Check the figures')
+            }
+            runRpc('add_delivery', {
+              p_supplier: args.p_supplier, p_date: r.date, p_invoice: r.invoice, p_kg_invoiced: r.kg_invoiced,
+              p_kg_received: r.kg_received, p_cost: r.cost, p_transport: r.transport,
+            })
+          } catch (err) {
+            db.deliveries.length = before
+            db.audit_log.length = auditBefore
+            saveDb()
+            throw new Error(`Delivery ${i + 1} (invoice ${r.invoice}): ${err.message}`)
+          }
+        })
+        return args.p_rows.length
+      }
       case 'add_delivery': {
         need('admin', 'accountant')
         if (args.p_date > todayStr) throw new Error('The delivery date is in the future')
