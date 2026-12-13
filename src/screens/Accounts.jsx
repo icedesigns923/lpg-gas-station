@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react'
 import { supabase } from '../supabase'
-import { rpc, all, useLoad, naira, kg, today, downloadCsv } from '../lib'
+import { rpc, all, useLoad, naira, kg, today, downloadCsv, withCorrections, SALE_COLS } from '../lib'
 import { Form, Field, Num, Facts, Table, Act, Receipt, SalesSection } from '../ui'
 
 export default function Accounts({ profile, settings }) {
@@ -11,13 +11,14 @@ export default function Accounts({ profile, settings }) {
   const data = useLoad(async () => ({
     pl: await rpc('profit_loss', { p_from: from, p_to: to }),
     book: await all(() => supabase.rpc('cashbook', { p_from: from, p_to: to })),
-    sales: await all(() => supabase.from('sales').select('id,ref,day,created_at,customer_name,phone,kg,price_per_kg,discount,total,pay_method,pay_ref,confirmed_at,reversed_at,reverse_reason')
-      .gte('day', from).lte('day', to).order('created_at', { ascending: false })),
+    sales: await withCorrections(await all(() => supabase.from('sales').select(SALE_COLS)
+      .gte('day', from).lte('day', to).order('created_at', { ascending: false })), profile.role),
+    openDay: (await rpc('current_day'))?.day,
     days: await all(() => supabase.from('days').select('*').gte('day', from).lte('day', to).order('day', { ascending: false })),
   }), [from, to])
   if (data.error) return <p className="bad">{data.error}</p>
   const d = data.data
-  const unconfirmed = d?.sales.filter(s => s.pay_method !== 'cash' && !s.confirmed_at && !s.reversed_at) || []
+  const unconfirmed = d?.sales.filter(s => s.pay_method !== 'cash' && !s.confirmed_at && !s.reversed_at && Number(s.total) > 0) || []
   const sum = k => d.book.reduce((t, r) => t + Number(r[k]), 0)
   const showReceipt = sale => {
     setReceipt(sale)
@@ -55,6 +56,7 @@ export default function Accounts({ profile, settings }) {
         <SalesSection
           title="Sales"
           sales={d.sales}
+          openDay={d.openDay}
           profile={profile}
           onView={showReceipt}
           onReload={deletedId => {

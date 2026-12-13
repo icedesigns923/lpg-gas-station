@@ -1,9 +1,7 @@
 import { useRef, useState } from 'react'
 import { supabase } from '../supabase'
-import { rpc, all, useLoad, naira, kg } from '../lib'
+import { rpc, all, useLoad, naira, kg, withCorrections, SALE_COLS as COLS } from '../lib'
 import { Form, Field, Num, Select, Facts, Receipt, SalesSection } from '../ui'
-
-const COLS = 'id,ref,day,created_at,customer_name,phone,kg,price_per_kg,discount,total,pay_method,pay_ref,confirmed_at,reversed_at,reverse_reason'
 
 export function OpenDay({ settings, done }) {
   return (
@@ -27,7 +25,7 @@ export default function Sell({ settings, profile }) {
       : d
         ? await all(() => supabase.from('sales').select(COLS).eq('day', d.day).order('created_at', { ascending: false }))
         : []
-    return { d, list }
+    return { d, list: await withCorrections(list, profile.role) }
   }, [scope])
   const [mode, setMode] = useState('kg')
   const [qty, setQty] = useState('')
@@ -89,6 +87,7 @@ export default function Sell({ settings, profile }) {
       <SalesSection
         title={scope === 'all' ? 'All sales' : 'Sales for the open day'}
         sales={list}
+        openDay={d.day}
         profile={profile}
         showDate={scope === 'all'}
         headerExtra={scopeToggle}

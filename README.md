@@ -38,6 +38,16 @@ Check the host's terms: some free plans do not allow business use.
 
 Close every day. Until a day is closed, new sales stay under that day's date.
 
+## Fixing a wrong sale
+Sales are never edited or deleted. While the day is open, the administrator reverses the sale and records it again.
+After closing, the administrator uses **Correct**: the original and its closing report stay as they were,
+and the difference is booked on the day of the correction.
+
+## Demo mode
+`npm run dev` (including an editor preview) shows a demo when no Supabase keys are set. It has a DEMO banner,
+accepts any password and keeps records only in that browser. A site built with `npm run build` never does this
+unless someone sets `VITE_DEMO_MODE=true` on the host. Do not set it on your real site.
+
 ## The two things still to check at the station
 - **Dispenser:** if it has a running total that never resets, choose "Yes" in Settings (between days).
   The app then reports gas that passed the meter without a sale.
@@ -46,7 +56,6 @@ Close every day. Until a day is closed, new sales stay under that day's date.
 
 ## Not in this release
 - **Correcting an approved expense, delivery or supplier payment, or a wrong deposit.** Check before saving.
-  Sales can be reversed only while their day is open.
 - Working without internet
 - Purchase orders, bank statement import, two-step sign-in
 - Customer database, marketing, staff attendance, compliance register, AI assistant
